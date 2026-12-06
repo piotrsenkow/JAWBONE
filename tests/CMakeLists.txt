@@ -54,5 +54,9 @@ add_executable(test_datalog_store test_datalog_store.c ${ROOT}/datalog_store.c)
 target_include_directories(test_datalog_store PRIVATE ${ROOT} ${CMAKE_CURRENT_SOURCE_DIR})
 add_test(NAME datalog_store COMMAND test_datalog_store)
 
+add_executable(test_console_key test_console_key.c ${ROOT}/console_key.c)
+target_include_directories(test_console_key PRIVATE ${ROOT} ${CMAKE_CURRENT_SOURCE_DIR})
+add_test(NAME console_key COMMAND test_console_key)
+
 # Scheduler simulation (real firmware files, simulated clock and GPS).
 add_subdirectory(sim)
