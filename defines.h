@@ -43,7 +43,13 @@
 #define LED_DARK_ABOVE_M 3000
 #define CONFIG_LOCATOR4 "AA22AB"       	       //gets overwritten by gps data anyway       
 
-#define LOW_CUTOFF_TEMP_FOR_SLEEP 666
+/* Battery mode only: below this RP2040 temperature (Fahrenheit) it counts as night, and the
+   tracker sends one window, sleeps about 2 minutes and reboots. Upstream set 666 (commit
+   7da7629), which made every temperature "night" in every mode. No real value is chosen yet:
+   pick one from the freezer test and flight 2 data. Until then night mode is off. */
+#ifndef LOW_CUTOFF_TEMP_FOR_SLEEP
+#define LOW_CUTOFF_TEMP_FOR_SLEEP -1000
+#endif
 
 //////////////// Other defines ////////////////////////////
 #define FALSE 0                                     /* Something is false. */

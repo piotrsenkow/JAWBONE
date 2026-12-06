@@ -3,8 +3,8 @@
  * hours of simulated time, then checks what went on air and when.
  *
  * Built twice: GPS_OFF_WHILE_WAITING=1 (this branch's default) and =0 (stock behaviour).
- * Scenarios marked "report" document upstream behaviour found by the simulation; they only
- * check that nothing crashed or stalled.
+ * The scenario marked "report" documents upstream behaviour found by the simulation; it only
+ * checks that nothing crashed or stalled.
  */
 #include <stdlib.h>
 #include <string.h>
@@ -219,32 +219,47 @@ static void late_fix_then_dropout(void)
     CHECK_EQ(s.tx_whole, 2);
 }
 
-/* Report: upstream's LOW_CUTOFF_TEMP_FOR_SLEEP is 666 F, so any real temperature counts as
-   "cold" and the tracker sleeps about 2 minutes and reboots after every window. */
-static void upstream_sleep(void)
+/* Cold, solar only, 4 packets per window. Upstream (LOW_CUTOFF_TEMP_FOR_SLEEP 666, any
+   mode) slept 2 minutes and rebooted after every window here, woke too late for the next
+   slot, and sent only 6 windows of 12. Sleep is now battery mode only. */
+static void cold_solar_4_packets(void)
 {
-    sim_scenario sc = base("report: sleep, 2 packets");
-    sc.deg_f = 20.0f;
-    summary s = run(&sc);
-    CHECK_EQ(s.windows, 12);
-    CHECK(s.boots >= 12);
-}
-
-static void upstream_sleep_4_packets(void)
-{
-    sim_scenario sc = base("report: sleep, 4 packets");
+    sim_scenario sc = base("cold, solar, 4 packets");
+    sc.t_end_us = HMS(16, 9, 0); /* the 16:00 window's fourth packet ends at about 16:08 */
     sc.deg_f = 20.0f;
     strcpy(sc.dext, "11-");
-    run(&sc);
+    summary s = run(&sc);
+    CHECK_EQ(s.boots, 1);
+    CHECK_EQ(s.windows, 12);
+    CHECK_EQ(s.tx_whole, 48);
 }
 
-/* Report: with all three extended-telemetry slots the schedule never has a gap, so the GPS is
-   never switched on again after the first fix. */
+/* Cold, battery mode (night, with the simulation's stand-in cutoff of 32 F): one window, about
+   2 minutes of sleep, reboot. With 2 packets it still makes every window. */
+static void cold_battery(void)
+{
+    sim_scenario sc = base("cold, battery mode");
+    sc.deg_f = 20.0f;
+    sc.battery_mode = true;
+    summary s = run(&sc);
+    CHECK(s.boots >= 12);
+    CHECK_EQ(s.windows, 12);
+    CHECK_EQ(s.tx_whole, 24);
+}
+
+/* All three extended-telemetry slots: 5 packets fill the whole window. Upstream never switched
+   the GPS on again after the first fix, so every packet carried that position. Now each window
+   starts from a fresh fix, which costs every other window. */
 static void five_packets(void)
 {
-    sim_scenario sc = base("report: 5 packets");
+    sim_scenario sc = base("5 packets");
     strcpy(sc.dext, "111");
-    run(&sc);
+    summary s = run(&sc);
+    CHECK_EQ(s.windows, 6);   /* 14:10, 14:30, ... 15:50 */
+    CHECK_EQ(s.tx_whole, 30);
+    CHECK(s.gps_ons >= 6);    /* a fresh fix before every window */
+    CHECK(s.off_min >= 0.1);
+    CHECK(s.off_max <= 1.0);
 }
 
 /* Report: standalone beacon mode (id13 "--", no suffix) schedules only packet type 3, but the
@@ -266,8 +281,8 @@ int main(void)
     never_fix();
     silent();
     late_fix_then_dropout();
-    upstream_sleep();
-    upstream_sleep_4_packets();
+    cold_solar_4_packets();
+    cold_battery();
     five_packets();
     standalone();
     return check_report(GPS_OFF_WHILE_WAITING ? "test_scheduler_sim" : "test_scheduler_sim_stock");

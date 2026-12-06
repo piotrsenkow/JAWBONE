@@ -13,7 +13,10 @@ function(add_scheduler_sim name gps_off)
   target_include_directories(${name} PRIVATE
       ${CMAKE_CURRENT_SOURCE_DIR}/fake_sdk ${CMAKE_CURRENT_SOURCE_DIR}
       ${CMAKE_CURRENT_SOURCE_DIR}/.. ${FW} ${FW}/geofence)
-  target_compile_definitions(${name} PRIVATE GPS_OFF_WHILE_WAITING=${gps_off})
+  # Night mode is off in the firmware until a real cutoff is chosen. A stand-in of 32 F here
+  # exercises the night-mode path and the battery-mode-only sleep.
+  target_compile_definitions(${name} PRIVATE GPS_OFF_WHILE_WAITING=${gps_off}
+                             LOW_CUTOFF_TEMP_FOR_SLEEP=32)
   target_link_options(${name} PRIVATE -Wl,--wrap=wspr_encode)
   target_link_libraries(${name} PRIVATE m)
   add_test(NAME ${name} COMMAND ${name})
