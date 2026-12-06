@@ -1,0 +1,39 @@
+# Host (PC) tests for the parts of JAWBONE that do not touch hardware.
+#
+#   cmake -S tests -B build-tests
+#   cmake --build build-tests
+#   ctest --test-dir build-tests --output-on-failure
+#
+# Separate from the firmware build: no Pico SDK needed.
+cmake_minimum_required(VERSION 3.13)
+project(jawbone_host_tests C)
+
+set(CMAKE_C_STANDARD 11)
+set(CMAKE_C_STANDARD_REQUIRED ON)
+if(NOT CMAKE_BUILD_TYPE)
+  set(CMAKE_BUILD_TYPE Debug)
+endif()
+
+option(JAWBONE_SANITIZE "Build with AddressSanitizer and UndefinedBehaviorSanitizer" ON)
+if(JAWBONE_SANITIZE)
+  add_compile_options(-fsanitize=address,undefined -fno-sanitize-recover=all
+                      -fno-omit-frame-pointer)
+  add_link_options(-fsanitize=address,undefined)
+endif()
+add_compile_options(-Wall -Wextra -Werror)
+
+set(ROOT ${CMAKE_CURRENT_SOURCE_DIR}/..)
+enable_testing()
+
+add_executable(test_nmea test_nmea.c ${ROOT}/nmea.c)
+target_include_directories(test_nmea PRIVATE ${ROOT} ${CMAKE_CURRENT_SOURCE_DIR})
+add_test(NAME nmea COMMAND test_nmea)
+
+add_executable(test_settings_store test_settings_store.c ${ROOT}/settings_store.c)
+target_include_directories(test_settings_store PRIVATE ${ROOT} ${CMAKE_CURRENT_SOURCE_DIR})
+add_test(NAME settings_store COMMAND test_settings_store)
+
+add_executable(test_geofence_smoke test_geofence_smoke.c ${ROOT}/geofence/geofence.c
+                                   ${ROOT}/geofence/geofence_regions.c)
+target_include_directories(test_geofence_smoke PRIVATE ${ROOT}/geofence ${CMAKE_CURRENT_SOURCE_DIR})
+add_test(NAME geofence_smoke COMMAND test_geofence_smoke)
