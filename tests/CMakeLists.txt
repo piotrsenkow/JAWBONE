@@ -46,5 +46,9 @@ add_executable(test_slot_timing test_slot_timing.c ${ROOT}/slot_timing.c)
 target_include_directories(test_slot_timing PRIVATE ${ROOT} ${CMAKE_CURRENT_SOURCE_DIR})
 add_test(NAME slot_timing COMMAND test_slot_timing)
 
+add_executable(test_boot_cause test_boot_cause.c ${ROOT}/boot_cause.c)
+target_include_directories(test_boot_cause PRIVATE ${ROOT} ${CMAKE_CURRENT_SOURCE_DIR})
+add_test(NAME boot_cause COMMAND test_boot_cause)
+
 # Scheduler simulation (real firmware files, simulated clock and GPS).
 add_subdirectory(sim)
