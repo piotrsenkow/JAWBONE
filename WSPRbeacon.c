@@ -75,6 +75,7 @@ static bool have_fix_this_cycle;
 static absolute_time_t slot_due;       //SEQ 55: when the slot starts, by the RP2040 timer
 static int slot_minute;                //SEQ 55: last digit of the slot's minute
 static uint32_t gps_early_offs;        //windows where the GPS was switched off before the slot
+static bool last_window_fenced;        //the last window was skipped: position in a no-transmit region
 
 /// Locked and waiting for the slot. Returns the next SEQ: 60 if the slot starts now; 55 with the
 /// GPS switched off if the fix has settled and the slot is far enough away (the RP2040 timer then
@@ -381,6 +382,7 @@ int WSPRbeaconTxScheduler(WSPRbeaconContext *pctx, int verbose)   // called ever
 		//inside a no-transmit region (or an impossible position): skip this whole window,
 		//keep the clock chip off, and keep the GPS on to try again at the next window
 		geofence_skips++;
+		last_window_fenced = true;
 																		if ((pctx->_txSched.verbosity>=1)||(pctx->_pTX->_p_oscillator->_pGPStime->Optional_Debug&(1<<2))) printf("geofence: silent at %s, window skipped (%lu so far)\n", fence.locator, (unsigned long)geofence_skips);
 		pctx->_txSched.led_mode = 2;
 		if (night_mode==1)       //battery night mode: nothing to send, so go back to sleep as after a transmission
@@ -416,6 +418,7 @@ int WSPRbeaconTxScheduler(WSPRbeaconContext *pctx, int verbose)   // called ever
 		altitude_snapshot=pctx->_pTX->_p_oscillator->_pGPStime->_altitude;     //save the value for later when used in 2nd packet
 		pctx->_txSched.voltage_at_idle=pctx->_txSched.voltage; //save idle voltage
 		start_time= get_absolute_time();  //record start time since GPS will now be off and no more time information
+		last_window_fenced = false;
 		gpio_put(GPS_ENABLE_PIN,1); sleep_ms(2);gpio_put(VFO_ENABLE_PIN,0);sleep_ms(2); //VFO ON, GPS off
 		pctx->_txSched.led_mode = 3; //TRansmittion in progress
 		SEQ=70;
@@ -776,6 +779,51 @@ char *WSPRbeaconGetLastQTHLocator(WSPRbeaconContext *pctx)                   //c
 	grid10=ten_char_grid[9];
 //	printf("chars 6 through 10: %d %d %d %d\n",pctx->grid7,pctx->grid8,pctx->grid9,pctx->grid10);
 	return get_mh(lat, lon, 6);
+}
+
+/// One line on what the scheduler is doing, for the USB console. Idea from
+/// EngineerGuy314/JAWBONE pull request 17 (The-Bootloader), extended to this fork's states.
+void WSPRbeaconGetTxStatus(const WSPRbeaconContext *pctx, char *buf, size_t size)
+{
+	const GPStimeData *t = &pctx->_pTX->_p_oscillator->_pGPStime->_time_data;
+	absolute_time_t now = get_absolute_time();
+	int searching_s = (int)(absolute_time_diff_us(start_time_of_GPS_search, now) / 1000000);
+	const char *note = last_window_fenced ? "; last window skipped, no-transmit region" : "";
+	int digit = -1;
+	int wait_s;
+
+	switch (SEQ)
+	{
+	case 10:
+	case 20:
+		snprintf(buf, size, "GPS on %d s, no data from it yet%s", searching_s, note);
+		return;
+	case 30:
+	case 35:
+	case 40:
+	case 50:
+		if (!t->_u8_is_solution_active)
+		{
+			snprintf(buf, size, "GPS searching %d s, %d sats%s", searching_s, t->sat_count, note);
+			return;
+		}
+		wait_s = slot_seconds_until(schedule, t->_u8_last_digit_minutes - '0', t->_seconds, &digit);
+		if (wait_s < 0)
+			snprintf(buf, size, "GPS fix, %d sats, no slot in the schedule", t->sat_count);
+		else
+			snprintf(buf, size, "GPS fix, %d sats, slot in %d s%s", t->sat_count, wait_s, note);
+		return;
+	case 55:
+	{
+		int64_t us = absolute_time_diff_us(now, slot_due);
+		snprintf(buf, size, "GPS off to save power, slot in %d s", (int)((us > 0 ? us : 0) / 1000000));
+		return;
+	}
+	default:   //60 to 90: sending a window's packets
+		snprintf(buf, size, "transmitting, symbol %d of 162, %d s into the packet", (int)pctx->_pTX->_ix_output,
+				 (int)(absolute_time_diff_us(start_time, now) / 1000000));
+		return;
+	}
 }
 
 uint8_t WSPRbeaconIsGPSsolutionActive(const WSPRbeaconContext *pctx)

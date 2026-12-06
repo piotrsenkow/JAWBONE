@@ -23,8 +23,12 @@ typedef struct {
     bool silent;        /* sends nothing at all */
     int64_t lat_1e7;    /* degrees x 1e7 */
     int64_t lon_1e7;
+    uint64_t move_at_us; /* > 0: from this true time on, the position is lat2, lon2 */
+    int64_t lat2_1e7, lon2_1e7;
     double alt_m;
     uint32_t latency_us; /* sentence for UTC second N is complete at the UART at N + latency */
+    int noise_every;     /* > 0: each character has a 1 in N chance of arriving damaged, with a
+                            framing error (fixed pseudo-random sequence) */
     struct {
         uint64_t from_us, to_us; /* true time, no fix inside this window */
     } dropout[4];
@@ -89,6 +93,12 @@ typedef struct {
     int boots;
     int overflow;
     char pending_packet[40];
+    uint32_t uart_noise_sent;  /* characters the simulated line damaged */
+    uint32_t uart_line_errors; /* GPStimeUartErrors(), summed over boots */
+    uint32_t uart_dropped;
+    int n_status;              /* distinct WSPRbeaconGetTxStatus() lines, up to the first digit */
+    char status[24][72];
+    uint64_t status_last[24];  /* true time each kind was last shown */
 } sim_log;
 
 extern sim_log *sim_shm;

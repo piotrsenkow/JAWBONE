@@ -47,6 +47,34 @@ void __wrap_wspr_encode(const char *call, const char *loc, const int8_t dbm, uin
     __real_wspr_encode(call, loc, dbm, symbols, verbos);
 }
 
+/* Record each kind of status line once: the text with every number replaced by '#'. */
+static void note_status(const WSPRbeaconContext *pWB)
+{
+    char line[96];
+    WSPRbeaconGetTxStatus(pWB, line, sizeof line);
+    char kind[sizeof sim_shm->status[0]];
+    size_t k = 0;
+    for (size_t i = 0; line[i] != '\0' && k + 1 < sizeof kind; i++) {
+        bool digit = line[i] >= '0' && line[i] <= '9';
+        if (!digit) {
+            kind[k++] = line[i];
+        } else if (i == 0 || line[i - 1] < '0' || line[i - 1] > '9') {
+            kind[k++] = '#';
+        }
+    }
+    kind[k] = '\0';
+    for (int i = 0; i < sim_shm->n_status; i++) {
+        if (strcmp(sim_shm->status[i], kind) == 0) {
+            sim_shm->status_last[i] = sim_now();
+            return;
+        }
+    }
+    if (sim_shm->n_status < (int)(sizeof sim_shm->status / sizeof sim_shm->status[0])) {
+        sim_shm->status_last[sim_shm->n_status] = sim_now();
+        snprintf(sim_shm->status[sim_shm->n_status++], sizeof sim_shm->status[0], "%s", kind);
+    }
+}
+
 int sim_run_boot(const sim_scenario *sc, uint64_t t_boot_us)
 {
     sim_boot(sc, t_boot_us);
@@ -71,6 +99,7 @@ int sim_run_boot(const sim_scenario *sc, uint64_t t_boot_us)
     RfGen._pGPStime->verbosity = 0;
 
     watchdog_enable(WATCHDOG_TIMEOUT_MS, true);
+    int result;
     for (;;) {
         uint64_t start = sim_now();
         watchdog_update();
@@ -79,18 +108,25 @@ int sim_run_boot(const sim_scenario *sc, uint64_t t_boot_us)
         pWB->_txSched.temp_in_Celsius = (int8_t)sc->temp_c;
         RfGen._pGPStime->temp_in_Celsius = (int8_t)sc->temp_c;
         pWB->_txSched.voltage = sc->volts;
+        note_status(pWB);
         sleep_ms(50);
         sim_loop_pass(sim_now() - start);
         if (trigger_sleep == 1) { /* main.c: write_NVRAM(), then go_to_sleep() */
             gpio_put(GPS_ENABLE_PIN, 1);
             gpio_put(VFO_ENABLE_PIN, 1);
             watchdog_disable();
-            sim_end_boot(EV_SLEEP);
-            return EV_SLEEP;
+            result = EV_SLEEP;
+            break;
         }
         if (sim_now() >= sc->t_end_us) {
-            sim_end_boot(EV_END);
-            return EV_END;
+            result = EV_END;
+            break;
         }
     }
+    uint32_t line_errors = 0, dropped = 0;
+    GPStimeUartErrors(&line_errors, &dropped);
+    sim_shm->uart_line_errors += line_errors;
+    sim_shm->uart_dropped += dropped;
+    sim_end_boot(result);
+    return result;
 }

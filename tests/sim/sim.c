@@ -78,6 +78,8 @@ void sim_note_packet(const char *text)
 
 /* ---- GPIO ----------------------------------------------------------------------------- */
 
+static void push_break(void);
+
 static bool pin[32];
 static bool gps_on, vfo_on;
 static uint64_t gps_t_on;
@@ -98,6 +100,8 @@ void gpio_put(uint gpio, bool value)
                 gps_t_on = T;
                 uint64_t first = T + (uint64_t)(S->gps.boot_s * SIM_S);
                 gps_next_second = (first + SIM_S - 1) / SIM_S;
+            } else {
+                push_break();
             }
         }
     } else if (gpio == SIM_VFO_ENABLE_PIN) {
@@ -121,8 +125,13 @@ uart_inst_t *const sim_uart0 = &u0;
 uart_inst_t *const sim_uart1 = &u1;
 
 static char rxq[8192];
+static uint8_t rxq_err[8192]; /* RSR flags for each queued character */
 static unsigned rx_head, rx_tail;
 static bool uart1_rx_irq;
+static uint32_t noise_state; /* xorshift32, for noise_every */
+static uart_hw_t uart_regs[2];
+
+uart_hw_t *uart_get_hw(uart_inst_t *u) { return &uart_regs[u == uart1 ? 1 : 0]; }
 
 uint uart_init(uart_inst_t *u, uint baud)
 {
@@ -144,6 +153,7 @@ char uart_getc(uart_inst_t *u)
         return 0;
     }
     char c = rxq[rx_tail];
+    uart_regs[1].rsr |= rxq_err[rx_tail]; /* stays set until the firmware writes RSR */
     rx_tail = (rx_tail + 1) % sizeof rxq;
     return c;
 }
@@ -220,6 +230,18 @@ void sim_panic(const char *fmt, ...)
 
 /* ---- GPS receiver ------------------------------------------------------------------------- */
 
+/* The GPS's TX line goes low when it loses power: the UART receives one 0 character flagged
+   as a break (and a framing error). */
+static void push_break(void)
+{
+    unsigned next = (rx_head + 1) % sizeof rxq;
+    if (next != rx_tail) {
+        rxq[rx_head] = '\0';
+        rxq_err[rx_head] = 0x4u | 0x1u; /* BE | FE */
+        rx_head = next; /* delivered by the interrupt pump, like any other character */
+    }
+}
+
 static void push_sentence(const char *body)
 {
     unsigned sum = 0;
@@ -233,7 +255,18 @@ static void push_sentence(const char *body)
         if (next == rx_tail) {
             return; /* UART overrun: real hardware drops characters too */
         }
-        rxq[rx_head] = line[i];
+        char c = line[i];
+        uint8_t err = 0;
+        noise_state ^= noise_state << 13;
+        noise_state ^= noise_state >> 17;
+        noise_state ^= noise_state << 5;
+        if (S->gps.noise_every > 0 && noise_state % (uint32_t)S->gps.noise_every == 0) {
+            c ^= 0x20;   /* damaged on the wire */
+            err = 0x1u;  /* framing error */
+            sim_shm->uart_noise_sent++;
+        }
+        rxq[rx_head] = c;
+        rxq_err[rx_head] = err;
         rx_head = next;
     }
 }
@@ -267,8 +300,9 @@ static void gps_deliver(uint64_t second)
     char body[128];
     if (fix) {
         char lat[24], lon[24];
-        coord(lat, sizeof lat, S->gps.lat_1e7, 2, 'N', 'S');
-        coord(lon, sizeof lon, S->gps.lon_1e7, 3, 'E', 'W');
+        bool moved = S->gps.move_at_us > 0 && second * SIM_S >= S->gps.move_at_us;
+        coord(lat, sizeof lat, moved ? S->gps.lat2_1e7 : S->gps.lat_1e7, 2, 'N', 'S');
+        coord(lon, sizeof lon, moved ? S->gps.lon2_1e7 : S->gps.lon_1e7, 3, 'E', 'W');
         snprintf(body, sizeof body, "GNGGA,%s,%s,%s,1,08,1.0,%.1f,M,0.0,M,,", hms, lat, lon,
                  S->gps.alt_m);
         push_sentence(body);
@@ -387,6 +421,8 @@ void sim_boot(const sim_scenario *sc, uint64_t t_boot_us)
     pin[SIM_GPS_ENABLE_PIN] = pin[SIM_VFO_ENABLE_PIN] = true; /* both off until the firmware says */
     gps_on = vfo_on = false;
     rx_head = rx_tail = 0;
+    noise_state = 2463534242u ^ (uint32_t)(t_boot_us / SIM_S);
+    memset(uart_regs, 0, sizeof uart_regs);
     memset(handler, 0, sizeof handler);
     memset(irq_on, 0, sizeof irq_on);
     alarm_valid = false;

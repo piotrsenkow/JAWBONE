@@ -117,6 +117,25 @@ static void print_summary(const sim_scenario *sc, const summary *s)
            s->gps_on_per_10min_s, s->gps_ons, s->max_loop_s);
 }
 
+static int status_index(const char *kind)
+{
+    for (int i = 0; i < sim_shm->n_status; i++) {
+        if (strcmp(sim_shm->status[i], kind) == 0) {
+            return i;
+        }
+    }
+    return -1;
+}
+
+static bool saw_status(const char *kind) { return status_index(kind) >= 0; }
+
+static void print_statuses(void)
+{
+    for (int i = 0; i < sim_shm->n_status; i++) {
+        printf("      status: %s\n", sim_shm->status[i]);
+    }
+}
+
 static summary run(const sim_scenario *sc)
 {
     CHECK_EQ(sim_run(sc), 0);
@@ -153,6 +172,42 @@ static void normal(void)
 #else
     CHECK(s.gps_on_per_10min_s > 300.0); /* stock: on from the window's end to the next slot */
 #endif
+    /* The console status line went through every state. */
+    print_statuses();
+    CHECK(saw_status("GPS on # s, no data from it yet"));
+    CHECK(saw_status("GPS searching # s, # sats"));
+    CHECK(saw_status("GPS fix, # sats, slot in # s"));
+    CHECK(saw_status("transmitting, symbol # of #, # s into the packet"));
+    CHECK(saw_status("GPS off to save power, slot in # s") == (GPS_OFF_WHILE_WAITING == 1));
+    CHECK(!saw_status("GPS fix, # sats, no slot in the schedule"));
+    CHECK_EQ(sim_shm->uart_line_errors, 0);
+    CHECK_EQ(sim_shm->uart_dropped, 0);
+}
+
+/* A noisy GPS line: 1 character in 300 damaged at random, flagged as a framing error. A
+   sentence is about 70 characters, so about 1 in 4 fails its checksum. */
+static void noisy_uart(void)
+{
+    sim_scenario sc = base("noisy GPS line");
+    sc.gps.noise_every = 300;
+    summary s = run(&sc);
+    CHECK(sim_shm->uart_line_errors > 100);
+    /* Each damaged character counted once: none missed, none counted twice. A few can still
+       be queued when a boot ends. */
+    CHECK(sim_shm->uart_line_errors <= sim_shm->uart_noise_sent);
+    CHECK(sim_shm->uart_line_errors + 5u * (uint32_t)s.boots >= sim_shm->uart_noise_sent);
+    CHECK_EQ(sim_shm->uart_dropped, 0);
+    printf("      %lu damaged characters counted\n", (unsigned long)sim_shm->uart_line_errors);
+#if GPS_OFF_WHILE_WAITING
+    /* The slot is timed from the last good sentence, so a lost sentence at second 0 does not
+       cost the window. */
+    CHECK_EQ(s.windows, 12);
+    CHECK_EQ(s.tx_whole, 24);
+#else
+    /* Stock watches for the sentence at second 0 of the slot minute; losing it loses the window. */
+    CHECK(s.windows < 12);
+    CHECK(s.windows > 0);
+#endif
 }
 
 /* RP2040 timer 100 ppm fast or slow: more than three times the 12 MHz crystal's rating. */
@@ -177,9 +232,40 @@ static void geofence(void)
     summary s = run(&sc);
     CHECK_EQ(s.tx, 0);
     CHECK_EQ(s.boots, 1);
+    CHECK(saw_status("GPS fix, # sats, slot in # s; last window skipped, no-transmit region"));
 #if GPS_OFF_WHILE_WAITING
     CHECK(s.gps_ons >= 12); /* still fixing every window, ready for when it leaves the region */
 #endif
+}
+
+/* Starts over London, leaves the region at 14:35. The console says a window was skipped until
+   the next window goes out, then stops saying it.
+   Stock keeps the GPS on, so the 14:40 window sees the new position: 9 windows. With the GPS
+   off while waiting, the decision for 14:40 uses the fix taken just after the 14:30 window
+   (about 14:31, still over London), so 14:40 is skipped too: 8 windows. The position behind a
+   geofence decision is 5 to 10 minutes old in that build. */
+static void leaves_geofence(void)
+{
+    sim_scenario sc = base("leaves no-transmit region");
+    sc.gps.lat_1e7 = 515070000;
+    sc.gps.lon_1e7 = -1280000;
+    sc.gps.move_at_us = HMS(14, 35, 0);
+    sc.gps.lat2_1e7 = 418800000;
+    sc.gps.lon2_1e7 = -876300000;
+    summary s = run(&sc);
+#if GPS_OFF_WHILE_WAITING
+    CHECK_EQ(s.windows, 8); /* 14:50 to 16:00 */
+    CHECK_EQ(s.tx_whole, 16);
+#else
+    CHECK_EQ(s.windows, 9); /* 14:40 to 16:00 */
+    CHECK_EQ(s.tx_whole, 18);
+#endif
+    int noted = status_index("GPS fix, # sats, slot in # s; last window skipped, no-transmit region");
+    CHECK(noted >= 0);
+    CHECK(sim_shm->n_tx > 0);
+    if (noted >= 0 && sim_shm->n_tx > 0) {
+        CHECK(sim_shm->status_last[noted] < sim_shm->tx[0].t_first);
+    }
 }
 
 /* GPS talks but never gets a fix: power-cycled every 20 minutes, never transmits. */
@@ -275,9 +361,11 @@ int main(void)
 {
     printf("GPS_OFF_WHILE_WAITING=%d\n", GPS_OFF_WHILE_WAITING);
     normal();
+    noisy_uart();
     drift(100000, "timer +100 ppm");
     drift(-100000, "timer -100 ppm");
     geofence();
+    leaves_geofence();
     never_fix();
     silent();
     late_fix_then_dropout();

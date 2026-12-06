@@ -381,6 +381,7 @@ void WSPRbeaconDumpContext(const WSPRbeaconContext *pctx);
 void misc_dump(const WSPRbeaconContext *pctx);
 char *WSPRbeaconGetLastQTHLocator(WSPRbeaconContext *pctx);
 uint8_t WSPRbeaconIsGPSsolutionActive(const WSPRbeaconContext *pctx);
+void WSPRbeaconGetTxStatus(const WSPRbeaconContext *pctx, char *buf, size_t size);   /* one line for the USB console */
 void encode_telen(uint32_t telen_val1,uint32_t telen_val2,char * telen_chars,uint8_t * telen_power, uint8_t packet_type);  
 void encode_telen2(uint32_t telen_val1,uint32_t telen_val2,char * telen_chars,uint8_t * telen_power, uint8_t packet_type);  
 void telem_add_values_to_Big64(int slot, WSPRbeaconContext *c); 
@@ -401,6 +402,7 @@ void RAM (GPStimeUartRxIsr)();
 void GPStimeDump(const GPStimeData *pd);
 void GPStimeProcess(void);   /* call from the main loop: parses queued GPS characters */
 absolute_time_t GPStimeLastTimeStamp(void);   /* when the last sentence carrying the time was parsed */
+void GPStimeUartErrors(uint32_t *line_errors, uint32_t *dropped);   /* damaged and lost GPS characters since boot */
 inline uint64_t GetUptime64(void)
 {
     const uint32_t lo = timer_hw->timelr;

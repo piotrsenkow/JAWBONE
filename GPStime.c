@@ -26,12 +26,26 @@ static volatile uint8_t s_rx_ring[GPS_RX_RING_SIZE];
 static volatile uint16_t s_rx_head; /* written only by the interrupt */
 static volatile uint16_t s_rx_tail; /* written only by GPStimeProcess */
 static volatile uint32_t s_rx_overruns;
+static volatile uint32_t s_uart_line_errors;  /* framing, parity or break errors: noise on the wire */
+static volatile uint32_t s_uart_hw_overruns;  /* the UART's receive FIFO was full: characters lost */
+static volatile uint32_t s_uart_breaks;       /* line held low, as when the GPS is unpowered: not noise */
 static nmea_line s_line;
 static absolute_time_t s_time_stamp;  /* when the last sentence carrying the time was parsed */
 
 absolute_time_t GPStimeLastTimeStamp(void)
 {
     return s_time_stamp;
+}
+
+/// Characters from the GPS that arrived damaged (line_errors: framing or parity) or were lost
+/// (dropped: the UART FIFO or the queue was full), since boot. Either can be NULL. Breaks (the
+/// line held low while the GPS is off) are not counted here.
+void GPStimeUartErrors(uint32_t *line_errors, uint32_t *dropped)
+{
+    if (line_errors)
+        *line_errors = s_uart_line_errors;
+    if (dropped)
+        *dropped = s_uart_hw_overruns + s_rx_overruns;
 }
 
 GPStimeContext *GPStimeInit(int uart_baud)
@@ -49,7 +63,10 @@ GPStimeContext *GPStimeInit(int uart_baud)
     spGPStimeData = &pgt->_time_data;
     uart_set_hw_flow(uart1, false, false);
     uart_set_format(uart1, 8, 1, UART_PARITY_NONE);
-    uart_set_fifo_enabled(uart1, false);  //this turns off the internal FIFO and makes chars come in one at a time
+    //32-character receive FIFO: while interrupts are off (a flash erase or program), it holds about
+    //33 ms of GPS data at 9600 baud instead of 1 character, and the interrupt runs once per 4 or more
+    //characters instead of once per character. (Idea from EngineerGuy314/JAWBONE pull request 17.)
+    uart_set_fifo_enabled(uart1, true);
     irq_set_exclusive_handler(UART1_IRQ, GPStimeUartRxIsr);
     irq_set_enabled(UART1_IRQ, true);
     uart_set_irq_enables(uart1, true, false);
@@ -72,6 +89,17 @@ void RAM (GPStimeUartRxIsr)()
     while (uart_is_readable(uart1))
     {
         uint8_t chr = (uint8_t)uart_getc(uart1);
+        uint32_t err = uart_get_hw(uart1)->rsr;  //error flags of the character just read
+        if (err)
+        {
+            uart_get_hw(uart1)->rsr = 0;            //any write clears them
+            if (err & UART_UARTRSR_OE_BITS)
+                s_uart_hw_overruns++;
+            if (err & UART_UARTRSR_BE_BITS)
+                s_uart_breaks++;                    //one per GPS power-off: its TX line goes low
+            else if (err & (UART_UARTRSR_FE_BITS | UART_UARTRSR_PE_BITS))
+                s_uart_line_errors++;               //the character is kept: its sentence fails the checksum
+        }
         uint16_t next = (uint16_t)((s_rx_head + 1u) & (GPS_RX_RING_SIZE - 1u));
         if (next != s_rx_tail)
         {
@@ -159,6 +187,8 @@ void GPStimeDump(const GPStimeData *pd)
 {
     printf("\nGPS solution is active:%u\n", pd->_u8_is_solution_active);
     printf("GPS Latitude:%lld Longtitude:%lld\n", pd->_i64_lat_100k, pd->_i64_lon_100k);
-    printf("GPS queue overruns:%lu\n", (unsigned long)s_rx_overruns);
+    printf("GPS characters damaged:%lu lost in UART:%lu lost in queue:%lu  line breaks (GPS off):%lu\n",
+           (unsigned long)s_uart_line_errors, (unsigned long)s_uart_hw_overruns, (unsigned long)s_rx_overruns,
+           (unsigned long)s_uart_breaks);
 
 }

@@ -90,6 +90,15 @@ void uart_set_irq_enables(uart_inst_t *u, bool rx, bool tx);
 bool uart_is_readable(uart_inst_t *u);
 char uart_getc(uart_inst_t *u);
 static inline void uart_puts(uart_inst_t *u, const char *s) { (void)u; (void)s; }
+/* Registers: only RSR (receive status) is modelled; sim.c sets it for each character read. */
+typedef struct {
+    volatile uint32_t dr, rsr;
+} uart_hw_t;
+uart_hw_t *uart_get_hw(uart_inst_t *u);
+#define UART_UARTRSR_OE_BITS 0x8u
+#define UART_UARTRSR_BE_BITS 0x4u
+#define UART_UARTRSR_PE_BITS 0x2u
+#define UART_UARTRSR_FE_BITS 0x1u
 static inline void uart_putc(uart_inst_t *u, char c) { (void)u; (void)c; }
 
 /* Interrupts */
