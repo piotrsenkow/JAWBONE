@@ -23,6 +23,7 @@
 #include "onewire/onewire_library.h"    // onewire library functions
 #include "onewire/ow_rom.h"             // onewire ROM command codes
 #include "onewire/ds18b20.h"            // ds18b20 function codes
+#include "settings_store.h"              // crash-safe settings slots
 
 
 WSPRbeaconContext *pWSPR;
@@ -151,7 +152,7 @@ int main()
 			deg_f= (tempC_raw_X*1.8)+32;
 			if (atoi(_Optional_Debug)&(1<<3))
 				{char buffer[64];
-				sprintf(buffer, "temp on start: %.1f xmit starts: %d xmit ENDS: %d\r\n", deg_f,xmit_starts,xmit_ends);
+				snprintf(buffer, sizeof buffer, "temp on start: %.1f xmit starts: %d xmit ENDS: %d\r\n", deg_f,xmit_starts,xmit_ends);
 				uart_puts(uart0, buffer);
 				}
 		
@@ -212,8 +213,12 @@ int main()
 	
 	if (atoi(_Optional_Debug)&(1<<3))  uart_puts(uart0, "LOOPing...\r\n");  //GPio12 debugging output
 
+	watchdog_enable(WATCHDOG_TIMEOUT_MS, true);  //reboot if the loop below ever stops for 8 s (pauses while a debugger halts the chip)
+
     for(;;)   //loop every ~ half second
     {		
+	watchdog_update();
+	GPStimeProcess();   //parse GPS sentences queued by the UART interrupt
 	
 	
 	
@@ -566,6 +571,7 @@ printf("See the Wiki for full list and range info.\n\n");
  */
 void user_interface(void)                                //called if keystroke from terminal on USB detected during operation.
 {
+watchdog_disable();   //the menu waits up to 60 s for keys; every exit from it reboots
 int c;
 char str[10];
 gpio_put(GPS_ENABLE_PIN,1);gpio_put(VFO_ENABLE_PIN,1);
@@ -654,9 +660,29 @@ show_values();          /* shows current VALUES  AND list of Valid Commands */
  * prints hexa listing of data and calls function which check data validity
  * 
  */
+static settings_plan nvram_plan;      //which slot holds the settings and which one the next write goes to
+static bool nvram_plan_ready = false;
+
+static uint32_t settings_slot_offset(int slot)
+{
+	return slot == SETTINGS_SLOT_A ? FLASH_TARGET_OFFSET : SETTINGS_SLOT_B_OFFSET;
+}
+
+static const uint8_t *settings_slot_ptr(int slot)
+{
+	return (const uint8_t *)(XIP_BASE + settings_slot_offset(slot));
+}
+
+static void plan_settings_slots(void)
+{
+	nvram_plan = settings_choose(settings_slot_ptr(SETTINGS_SLOT_A), settings_slot_ptr(SETTINGS_SLOT_B));
+	nvram_plan_ready = true;
+}
+
 void read_NVRAM(void)
 {
-const uint8_t *flash_target_contents = (const uint8_t *) (XIP_BASE + FLASH_TARGET_OFFSET); //a pointer to a safe place after the program memory
+plan_settings_slots();
+const uint8_t *flash_target_contents = settings_slot_ptr(nvram_plan.read_slot); //newest good copy; slot A in the stock layout if no copy is sealed yet
 
 print_buf(flash_target_contents, FLASH_PAGE_SIZE); //256
 
@@ -694,6 +720,8 @@ memcpy(&xmit_ends, flash_target_contents + 33, 2);
 void write_NVRAM(void)
 {
     uint8_t data_chunk[FLASH_PAGE_SIZE];  //256 bytes
+	memset(data_chunk, 0, sizeof data_chunk);
+	if (!nvram_plan_ready) plan_settings_slots();
 
 	strncpy(data_chunk,_callsign, 6);
 	strncpy(data_chunk+6,_id13,  2);
@@ -717,10 +745,16 @@ void write_NVRAM(void)
 	memcpy(data_chunk + 33, &xmit_ends, 2);
 
 
+	//seal with a sequence number and CRC, and write to the slot that does NOT hold the newest good copy,
+	//so a power cut during the erase or program leaves that copy intact (settings_store.h)
+	settings_seal(data_chunk, nvram_plan.next_seq);
+	uint32_t offset = settings_slot_offset(nvram_plan.write_slot);
+
 	uint32_t ints = save_and_disable_interrupts();
-    flash_range_erase(FLASH_TARGET_OFFSET, FLASH_SECTOR_SIZE);  //a "Sector" is 4096 bytes             FLASH_TARGET_OFFSET,FLASH_SECTOR_SIZE,FLASH_PAGE_SIZE = 040000x, 4096, 256
-	flash_range_program(FLASH_TARGET_OFFSET, data_chunk, FLASH_PAGE_SIZE);  //writes 256 bytes (one "page") (16 pages per sector)
-	restore_interrupts (ints);												//you could theoretically write 16 pages at once (a whole sector)
+    flash_range_erase(offset, FLASH_SECTOR_SIZE);  //a "Sector" is 4096 bytes
+	flash_range_program(offset, data_chunk, FLASH_PAGE_SIZE);  //writes 256 bytes (one "page") (16 pages per sector)
+	restore_interrupts (ints);
+	nvram_plan = settings_after_write(nvram_plan);
 
 }
 ////////////////////////////////////////////////////////////////////////////////////////////////////////////////
@@ -1176,6 +1210,7 @@ void datalog_loop()          //datalogging is very out of date
 	 
 				do
 					{
+						GPStimeProcess();
 						t = absolute_time_diff_us(GPS_wait_start_time, get_absolute_time());	
 										if (getchar_timeout_us(0)>0)   //looks for input on USB serial port only. Note: getchar_timeout_us(0) returns a -2 (as of sdk 2) if no keypress. But if you force it into a Char type, becomes something else
 										{
@@ -1189,14 +1224,14 @@ void datalog_loop()          //datalogging is very out of date
 
 				if (RfGen._pGPStime->_time_data.sat_count>=4)
 				{
-				sleep_ms(3000); //even though sat count seen, wait a bit longer
-				sprintf(string_to_log,"latitutde:,%lli,longitude:,%lli,altitude:,%f,sat count:,%d,time:,%s,temp:,%f,bat voltage:,%f,seconds to aquisition:,%d\n",RfGen._pGPStime->_time_data._i64_lon_100k,RfGen._pGPStime->_time_data._i64_lat_100k,RfGen._pGPStime->_altitude,RfGen._pGPStime->_time_data.sat_count,RfGen._pGPStime->_time_data._full_time_string,tempf,volts,elapsed_seconds);
+				for (int i = 0; i < 300; i++) { sleep_ms(10); GPStimeProcess(); } //even though sat count seen, wait a bit longer (3 s), still reading GPS
+				snprintf(string_to_log,sizeof string_to_log,"latitutde:,%lli,longitude:,%lli,altitude:,%f,sat count:,%d,time:,%s,temp:,%f,bat voltage:,%f,seconds to aquisition:,%d\n",RfGen._pGPStime->_time_data._i64_lat_100k,RfGen._pGPStime->_time_data._i64_lon_100k,RfGen._pGPStime->_altitude,RfGen._pGPStime->_time_data.sat_count,RfGen._pGPStime->_time_data._full_time_string,tempf,volts,elapsed_seconds);
 				write_to_next_avail_flash(string_to_log);
 				printf("GPS data has been logged.\n");
 				}
 					else
 				{
-				sprintf(string_to_log,"no reading, time might be:,%s,temp:,%f,bat voltage:,%f\n",RfGen._pGPStime->_time_data._full_time_string,tempf,volts);
+				snprintf(string_to_log,sizeof string_to_log,"no reading, time might be:,%s,temp:,%f,bat voltage:,%f\n",RfGen._pGPStime->_time_data._full_time_string,tempf,volts);
 				write_to_next_avail_flash(string_to_log);
 				printf("NO GPS seen :-(\n");
 				}
@@ -1260,6 +1295,9 @@ void go_to_sleep(void)
 
     // Flush pending serial output
     stdio_flush();
+
+    // No watchdog during sleep: waking up forces a reboot below anyway
+    watchdog_disable();
 
     // Enable processor deep sleep
     scb_hw->scr |= ARM_CPU_PREFIXED(SCR_SLEEPDEEP_BITS);

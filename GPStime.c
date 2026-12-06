@@ -5,26 +5,37 @@
 //  PROJECT PAGE
 //  https://github.com/RPiks/pico-WSPR-tx
 ///////////////////////////////////////////////////////////////////////////////
+//
+// GPS input. The UART interrupt only queues characters. GPStimeProcess(), called from
+// the main loop, assembles sentences, checks their NMEA checksums and parses them
+// (nmea.c). Keeping the parse out of the interrupt means:
+//   - the interrupt is a few microseconds, so no characters are lost while parsing;
+//   - position and time are written and read by the same code path, so the main loop
+//     never sees a half-updated 64-bit latitude or longitude.
 
 #include "defines.h"
+#include "nmea.h"
 
 static GPStimeContext *spGPStimeContext = NULL;
 static GPStimeData *spGPStimeData = NULL;
-static uint16_t byte_count;
 
-static int sm;
-static uint offset;
-static int32_t tics_per_second;
-static int32_t nanosecs_per_tick;
+/* Characters from the GPS receiver. Single producer (interrupt), single consumer
+   (GPStimeProcess). 1024 bytes hold about 1 s of data at 9600 baud. */
+#define GPS_RX_RING_SIZE 1024u /* power of two */
+static volatile uint8_t s_rx_ring[GPS_RX_RING_SIZE];
+static volatile uint16_t s_rx_head; /* written only by the interrupt */
+static volatile uint16_t s_rx_tail; /* written only by GPStimeProcess */
+static volatile uint32_t s_rx_overruns;
+static nmea_line s_line;
 
 GPStimeContext *GPStimeInit(int uart_baud)
 {
-  
+
     // Set up our UART with the required speed & assign pins.
     uart_init(uart1, uart_baud);
     gpio_set_function(8, GPIO_FUNC_UART);
     gpio_set_function(9, GPIO_FUNC_UART);
-    
+
     GPStimeContext *pgt = calloc(1, sizeof(GPStimeContext));
 	pgt->_uart_baudrate = uart_baud;
 
@@ -36,7 +47,7 @@ GPStimeContext *GPStimeInit(int uart_baud)
     irq_set_exclusive_handler(UART1_IRQ, GPStimeUartRxIsr);
     irq_set_enabled(UART1_IRQ, true);
     uart_set_irq_enables(uart1, true, false);
-	
+
 	return pgt;
 }
 
@@ -49,153 +60,88 @@ void GPStimeDestroy(GPStimeContext **pp)
     *pp = NULL;
 }
 
-///  UART FIFO ISR. Processes another N chars received from GPS receiver
+///  UART receive interrupt: queue every waiting character, nothing else.
 void RAM (GPStimeUartRxIsr)()
 {
-    if((spGPStimeContext))
+    while (uart_is_readable(uart1))
     {
-		uart_inst_t *puart_id = uart1;
-        while (uart_is_readable(puart_id))
+        uint8_t chr = (uint8_t)uart_getc(uart1);
+        uint16_t next = (uint16_t)((s_rx_head + 1u) & (GPS_RX_RING_SIZE - 1u));
+        if (next != s_rx_tail)
         {
-            uint8_t chr = uart_getc(puart_id);
-            spGPStimeContext->_pbytebuff[spGPStimeContext->_u8_ixw++] = chr;
-            if ('\n' == chr)
-			{
-				spGPStimeContext->_pbytebuff[spGPStimeContext->_u8_ixw]=0;//null terminates
-				spGPStimeContext->_is_sentence_ready =1;
-				break;
-			}            
+            s_rx_ring[s_rx_head] = chr;
+            s_rx_head = next;
         }
-		
-	   if(spGPStimeContext->_is_sentence_ready)
-        {
-			
-				
-			spGPStimeContext->_u8_ixw = 0;     
-														if ((spGPStimeContext->verbosity>=8)&&(spGPStimeContext->user_setup_menu_active==0 ))  printf("dump ALL RAW FIFO: %s",(char *)spGPStimeContext->_pbytebuff);           
-														if (spGPStimeContext->Optional_Debug&(1<<0)) printf("%s",(char *)spGPStimeContext->_pbytebuff);    //zeroeth bit in optional debug dumps all GPS       
-														
-            spGPStimeContext->_is_sentence_ready =0;
-			spGPStimeContext->_i32_error_count -= parse_GPS_data(spGPStimeContext);
-        }
+        else
+            s_rx_overruns++;  //queue full: character dropped; the sentence fails its checksum
     }
 }
 
-/// @brief Processes a NMEA sentence GxRMC.
-///////****************************************************************************
-bool get_8th_field_as_float(const char *line, double *out_val) {
-    if (!line || !out_val) return false;
+/// Parse every complete sentence queued since the last call. Call from the main loop.
+void GPStimeProcess(void)
+{
+    GPStimeContext *pg = spGPStimeContext;
+    while (s_rx_tail != s_rx_head)
+    {
+        char c = (char)s_rx_ring[s_rx_tail];
+        s_rx_tail = (uint16_t)((s_rx_tail + 1u) & (GPS_RX_RING_SIZE - 1u));
+        if (pg == NULL || !nmea_line_push(&s_line, c))
+            continue;
 
-    char buf[512];
-    strncpy(buf, line, sizeof(buf));
-    buf[sizeof(buf)-1] = '\0'; // ensure null termination
-
-    char *token;
-    char *rest = buf;
-    int field_num = 0;
-
-    while ((token = strsep(&rest, ",")) != NULL) {  // strsep handles empty fields
-        field_num++;
-        if (field_num == 8) {
-            // Skip empty fields
-            if (token[0] == '\0') return false;
-
-            char *endptr;
-            double val = strtod(token, &endptr);
-            if (endptr == token) return false;  // not a number
-            *out_val = val;
-            return true;
-        }
+        size_t n = strlen(s_line.buf);  /* at most NMEA_MAX_LINE, below sizeof _pbytebuff */
+        memcpy(pg->_pbytebuff, s_line.buf, n + 1);
+														if ((pg->verbosity>=8)&&(pg->user_setup_menu_active==0 ))  printf("dump ALL RAW FIFO: %s\n",(char *)pg->_pbytebuff);
+														if (pg->Optional_Debug&(1<<0)) printf("%s\n",(char *)pg->_pbytebuff);    //zeroeth bit in optional debug dumps all GPS
+        pg->_i32_error_count -= parse_GPS_data(pg);
     }
-
-    return false;  // fewer than 8 fields
 }
+
 //***************************************************************************
+/// Parse the sentence in pg->_pbytebuff. GGA gives time, fix, satellites, position and
+/// altitude; RMC gives speed. Returns 0, or -1 for a sentence that failed its checksum.
 int parse_GPS_data(GPStimeContext *pg)
-{                                               //"$GxRMC has time, locations, altitude and sat count! unlike $xxGGA it does NOT have date, but so what
-    uint8_t *prmc = (uint8_t *)strnstr((char *)pg->_pbytebuff, "$GNGGA,", sizeof(pg->_pbytebuff));
-    uint8_t *gnrmc = (uint8_t *)strnstr((char *)pg->_pbytebuff, "$GNRMC,", sizeof(pg->_pbytebuff));
-    
-	if(gnrmc)
+{
+    const char *s = (const char *)pg->_pbytebuff;
+
+    if (nmea_is_type(s, "RMC"))
     {
-			double speed; // = (float) strtod( (const char *)prmc + u8ixcollector[5],NULL);  //fyi this is a much cleaner way to extract value. quits parsing at comma automatically			
-			get_8th_field_as_float(gnrmc, &speed);
-			pg->_time_data.knots = speed/2;
-	}
-	
-	if(prmc)
-    {			
-																								if ((spGPStimeContext->verbosity>=7)&&(spGPStimeContext->user_setup_menu_active==0 )) 	printf("Found GxGGA len: %d  full buff: %s",sizeof(pg->_pbytebuff),(char *)pg->_pbytebuff);// printf("prmc found: %s\n",(char *)prmc);
-		pg->message_count++;      //valid mesg count
-        uint64_t tm_fix = GetUptime64();
-        uint8_t u8ixcollector[16] = {0};   //collects locations of commas
-        uint8_t chksum = 0;
-        for(uint8_t u8ix = 0, i = 0; u8ix != strlen(prmc); ++u8ix)
-        {
-            uint8_t *p = prmc + u8ix;
-            chksum ^= *p;
-            if(',' == *p)
-            {
-                *p = 0;
-                u8ixcollector[i++] = u8ix + 1;
-                if('*' == *p || 12 == i)
-                    break;
-            }
-        }		
-		pg->_time_data._u8_last_digit_minutes= *(prmc + u8ixcollector[0] + 3);
-		pg->_time_data._seconds= atoi(((const char *)prmc + u8ixcollector[0] + 4));
-		char first_digit_minute=*(prmc + u8ixcollector[0] + 2);		
-		pg->_time_data._u8_last_digit_hour= *(prmc + u8ixcollector[0] + 1);		
-		char first_digit_hour = *(prmc + u8ixcollector[0]);			
-		pg->_time_data.minute= 10*(first_digit_minute-'0')+ (pg->_time_data._u8_last_digit_minutes-'0');
-		pg->_time_data.hour =10*(first_digit_hour-'0')+ (pg->_time_data._u8_last_digit_hour-'0');		
-		strncpy(pg->_time_data._full_time_string, (const char *)prmc + u8ixcollector[0], 6);pg->_time_data._full_time_string[6]=0;
-				
-        pg->_time_data._u8_is_solution_active = (prmc[u8ixcollector[5]]>48);   //numeric 0 for no fix, 1 2 or 3 for various fix types //printf("char is: %c\n",prmc[u8ixcollector[5]]);
-		pg->_time_data.sat_count = atoi((const char *)prmc + u8ixcollector[6]); 
-		
-															if ((spGPStimeContext->verbosity>=6)&&(spGPStimeContext->user_setup_menu_active==0 )) printf("sat count: %d\n",pg->_time_data.sat_count);
+        double speed;
+        if (nmea_parse_rmc_knots(s, &speed))
+            pg->_time_data.knots = (uint32_t)(speed / 2);
+        return 0;
+    }
+    if (!nmea_is_type(s, "GGA"))
+        return 0;
 
-        if(pg->_time_data._u8_is_solution_active)
-        {											 
+    nmea_gga g;
+    if (!nmea_parse_gga(s, &g))
+        return -1;  //damaged sentence: nothing from it is used
+																								if ((pg->verbosity>=7)&&(pg->user_setup_menu_active==0 )) 	printf("Found GxGGA: %s\n",s);
+    pg->message_count++;      //valid mesg count
 
-//			printf("_u8_is_solution_active: %d GxGGA len: %d  contents %s  minute last dig : %c seconds: %d ",pg->_time_data._u8_is_solution_active,sizeof(pg->_pbytebuff),(char *)pg->_pbytebuff,pg->_time_data._u8_last_digit_minutes,pg->_time_data._seconds);
-			char firstTwo[3]; // Array to hold the first two characters
-			strncpy(firstTwo, (const char *)prmc + u8ixcollector[1], 2);
-			firstTwo[2] = '\0'; // Null terminate the string
-			int dd_lat= atoi(firstTwo);
-			pg->_time_data._i64_lat_100k = (int64_t)(.5f + 1e5 * ( (100*dd_lat) + atof((const char *)prmc + u8ixcollector[1]+2)/0.6)          ); 
-            if('N' == prmc[u8ixcollector[2]]) { }
-            else if('S' == prmc[u8ixcollector[2]])  //Thanks Ross!
-            {
-                INVERSE(pg->_time_data._i64_lat_100k);
-            }
-            else
-                return -2;
-			
-			char firstThree[4]; // Array to hold the first two characters
-			strncpy(firstThree, (const char *)prmc + u8ixcollector[3], 3);
-			firstThree[3] = '\0'; // Null terminate the string
-			int dd_lon= atoi(firstThree);									   
-            pg->_time_data._i64_lon_100k = (int64_t)(.5f + 1e5 * ( (100*dd_lon) + atof((const char *)prmc + u8ixcollector[3]+3)/0.6)  );
-            if('E' == prmc[u8ixcollector[4]]) { }
-            else if('W' == prmc[u8ixcollector[4]])
-            {
-                INVERSE(pg->_time_data._i64_lon_100k);
-            }
-            else
-            {
-                return -3;
-            }	
-			float f;
-			f = (float)atof((char *)prmc+u8ixcollector[8]);  
-			pg->_altitude=f;    	
-			//pg->_altitude=12500;     //FORCING A SPECIFIC ALTITUDE for debugging			
-		  //printf("GPS Latitude:%lld Longtitude:%lld\n", pg->_time_data._i64_lat_100k, pg->_time_data._i64_lon_100k);		
-		
-		}
+    if (g.has_time)
+    {
+        pg->_time_data._u8_last_digit_minutes = g.hhmmss[3];
+        pg->_time_data._seconds = g.second;
+        pg->_time_data._u8_last_digit_hour = g.hhmmss[1];
+        pg->_time_data.minute = g.minute;
+        pg->_time_data.hour = g.hour;
+        memcpy(pg->_time_data._full_time_string, g.hhmmss, sizeof g.hhmmss);
     }
 
+    /* A fix counts only with a usable position and time: the scheduler keys the
+       transmitter from this time and reports this position. */
+    pg->_time_data._u8_is_solution_active = (g.fix_quality > 0) && g.has_position && g.has_time;
+    pg->_time_data.sat_count = g.sat_count;
+															if ((pg->verbosity>=6)&&(pg->user_setup_menu_active==0 )) printf("sat count: %d\n",pg->_time_data.sat_count);
+
+    if (g.has_position)
+    {
+        pg->_time_data._i64_lat_100k = g.lat_1e7;  /* despite the name, units of 1e-7 degree */
+        pg->_time_data._i64_lon_100k = g.lon_1e7;
+        if (g.has_altitude)
+            pg->_altitude = g.altitude_m;
+    }
     return 0;
 }
 
@@ -206,5 +152,6 @@ void GPStimeDump(const GPStimeData *pd)
 {
     printf("\nGPS solution is active:%u\n", pd->_u8_is_solution_active);
     printf("GPS Latitude:%lld Longtitude:%lld\n", pd->_i64_lat_100k, pd->_i64_lon_100k);
+    printf("GPS queue overruns:%lu\n", (unsigned long)s_rx_overruns);
 
 }

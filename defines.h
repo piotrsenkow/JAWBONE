@@ -19,6 +19,16 @@
 
 #define LED_PIN  25 /* 25 for pi pico, 13 for Waveshare rp2040-zero  */
 #define FLASH_TARGET_OFFSET (256 * 1024) //leaves 256k of space for the program
+/* Settings slot B, for crash-safe settings (settings_store.h). Slot A is FLASH_TARGET_OFFSET.
+   Sector 321: after the datalog area, sectors 65 to 320 (datalog_special_functions). */
+#define SETTINGS_SLOT_B_OFFSET (321 * 4096)
+
+/* Hardware watchdog: reboot if the main loop stops for this long. RP2040 maximum is
+   about 8.3 s. */
+#define WATCHDOG_TIMEOUT_MS 8000
+
+/* Power-cycle the GPS if it has had no fix for this long since it was switched on. */
+#define GPS_NO_FIX_RESTART_MINUTES 20
 #define CONFIG_LOCATOR4 "AA22AB"       	       //gets overwritten by gps data anyway       
 
 #define LOW_CUTOFF_TEMP_FOR_SLEEP 666
@@ -371,7 +381,7 @@ void GPStimeDestroy(GPStimeContext **pp);
 int parse_GPS_data(GPStimeContext *pg);
 void RAM (GPStimeUartRxIsr)();
 void GPStimeDump(const GPStimeData *pd);
-bool get_8th_field_as_float(const char *line, double *out_val);
+void GPStimeProcess(void);   /* call from the main loop: parses queued GPS characters */
 inline uint64_t GetUptime64(void)
 {
     const uint32_t lo = timer_hw->timelr;

@@ -11,6 +11,8 @@
 #include "hardware/rtc.h" 
 #include "hardware/watchdog.h"
 #include "pico/multicore.h"
+#include "geofence.h"
+
 
 
 static char grid5;
@@ -63,6 +65,29 @@ extern int night_mode;
 extern int trigger_a_save;
 extern int trigger_sleep;
 extern float deg_f;
+
+static uint32_t geofence_skips;  //windows skipped because the position was in a no-transmit region
+static uint32_t gps_restarts;    //times the GPS was power-cycled after going too long without a fix
+static absolute_time_t last_fix_seen;  //last time the scheduler saw a valid fix
+
+/// If the GPS has had no fix for GPS_NO_FIX_RESTART_MINUTES, counted from when it was switched
+/// on or from its last fix, whichever is later, switch it off for a second and start the search
+/// again (SEQ 10). A short dropout after a long wait for the slot does not count as stuck.
+static void restart_gps_if_stuck(WSPRbeaconContext *pctx, int *seq)
+{
+	absolute_time_t since = start_time_of_GPS_search;
+	if (absolute_time_diff_us(since, last_fix_seen) > 0)
+		since = last_fix_seen;
+	if (absolute_time_diff_us(since, get_absolute_time()) > (int64_t)GPS_NO_FIX_RESTART_MINUTES * 60 * 1000000)
+	{
+		gpio_put(GPS_ENABLE_PIN,1);  //GPS off (inverse logic)
+		sleep_ms(1000);
+		gps_restarts++;
+		*seq = 10;                   //SEQ 10 switches it back on and restarts the timer
+																		if (pctx->_pTX->_p_oscillator->_pGPStime->Optional_Debug&(1<<2))	printf("no GPS fix for %d minutes, power-cycling GPS (restart #%lu)\n", GPS_NO_FIX_RESTART_MINUTES, (unsigned long)gps_restarts);
+	}
+}
+
 
 
 static void sleep_callback(void) {
@@ -190,6 +215,7 @@ int WSPRbeaconTxScheduler(WSPRbeaconContext *pctx, int verbose)   // called ever
 {
               	
     const uint32_t is_GPS_active = pctx->_pTX->_p_oscillator->_pGPStime->_time_data._u8_is_solution_active;  //on if valid 3d fix
+	if (is_GPS_active==1) last_fix_seen = get_absolute_time();
 	pctx->_txSched.minutes_since_boot=floor((to_ms_since_boot(get_absolute_time()) / (uint32_t)60000) );     //used for DEXT
 	
 	if (SEQ==10)
@@ -210,6 +236,8 @@ int WSPRbeaconTxScheduler(WSPRbeaconContext *pctx, int verbose)   // called ever
 				SEQ=30;
 																		if (pctx->_pTX->_p_oscillator->_pGPStime->Optional_Debug&(1<<2))	 printf("GPS serial comms est\n");
 			}
+			else
+				restart_gps_if_stuck(pctx, &SEQ);  //no valid sentences at all for 20 minutes
 	}
 
 
@@ -220,7 +248,11 @@ int WSPRbeaconTxScheduler(WSPRbeaconContext *pctx, int verbose)   // called ever
 			SEQ=40;
 		if (is_GPS_active==1)
 			SEQ = 35;
-		else if (gps_state==1) gps_state=2;  //if GPS lock had been received, but lost before time to xmit, sets "gps flakey" flag (gps_state=2)
+		else
+		{
+			if (gps_state==1) gps_state=2;  //if GPS lock had been received, but lost before time to xmit, sets "gps flakey" flag (gps_state=2)
+			restart_gps_if_stuck(pctx, &SEQ);
+		}
 	}
 
 
@@ -268,6 +300,7 @@ int WSPRbeaconTxScheduler(WSPRbeaconContext *pctx, int verbose)   // called ever
 			pctx->_txSched.led_mode = 1;
 			if (gps_state==1) gps_state=2; //if GPS lock had been received, but lost before time to xmit, sets "gps flakey" flag (gps_state=2)
 			SEQ = 40;  //redundnat, just means stay in this state
+			restart_gps_if_stuck(pctx, &SEQ);
 		}
 	}
 
@@ -285,13 +318,33 @@ int WSPRbeaconTxScheduler(WSPRbeaconContext *pctx, int verbose)   // called ever
 
 	if (SEQ==60) //GPS Off, VFO ON. also convert last known good positions to characters
 	{
+	//one snapshot of the fix, used for both the geofence and the grid (units of 1e-7 degree)
+	const int64_t lat_1e7 = pctx->_pTX->_p_oscillator->_pGPStime->_time_data._i64_lat_100k;
+	const int64_t lon_1e7 = pctx->_pTX->_p_oscillator->_pGPStime->_time_data._i64_lon_100k;
 
-    char ten_char_grid[10];
+	gf_decision fence = gf_decide(&gf_default_table, gf_from_1e7(lat_1e7), gf_from_1e7(lon_1e7));
+	if (fence.silent)
+	{
+		//inside a no-transmit region (or an impossible position): skip this whole window,
+		//keep the clock chip off, and keep the GPS on to try again at the next window
+		geofence_skips++;
+																		if ((pctx->_txSched.verbosity>=1)||(pctx->_pTX->_p_oscillator->_pGPStime->Optional_Debug&(1<<2))) printf("geofence: silent at %s, window skipped (%lu so far)\n", fence.locator, (unsigned long)geofence_skips);
+		pctx->_txSched.led_mode = 2;
+		if (night_mode==1)       //battery night mode: nothing to send, so go back to sleep as after a transmission
+		{
+			trigger_a_save=1;
+			trigger_sleep=1;
+		}
+		SEQ=10;
+	}
+	else
+	{
+    char ten_char_grid[11];   //10 characters plus the terminator
 
 		//the next line extracts 10 grid chars from actuall gps positions
-	snprintf(ten_char_grid,11,get_mh((1e-7 * (double)pctx->_pTX->_p_oscillator->_pGPStime->_time_data._i64_lat_100k), (1e-7 * (double)pctx->_pTX->_p_oscillator->_pGPStime->_time_data._i64_lon_100k), 10));
+	snprintf(ten_char_grid,sizeof ten_char_grid,"%s",get_mh(1e-7 * (double)lat_1e7, 1e-7 * (double)lon_1e7, 10));
 
-	snprintf(pctx->_pu8_locator,7,ten_char_grid, 6);
+	snprintf((char *)pctx->_pu8_locator,sizeof pctx->_pu8_locator,"%.6s",ten_char_grid);
 	strncpy(_4_char_version_of_locator, pctx->_pu8_locator, 4);     //only take first 4 chars of locator
 	_4_char_version_of_locator[4]=0;  //add null terminator
 	grid5 = pctx->_pu8_locator[4];  //record the values of grid chars 5 and 6 now, but they won't be used until packet type 2 is created
@@ -314,6 +367,7 @@ int WSPRbeaconTxScheduler(WSPRbeaconContext *pctx, int verbose)   // called ever
 		pctx->_txSched.led_mode = 3; //TRansmittion in progress
 		SEQ=70;
 		xmit_count++;
+	}  //end of: not inside a no-transmit region
 	}
 
 	if (SEQ==70) //create and send packet
@@ -651,14 +705,14 @@ void WSPRbeaconDumpContext(const WSPRbeaconContext *pctx)  //called ~ every 20 s
 /// @remark It uses third-party project https://github.com/sp6q/maidenhead .
 char *WSPRbeaconGetLastQTHLocator(WSPRbeaconContext *pctx)                   //called every second or so
 {
-    char ten_char_grid[10];
+    char ten_char_grid[11];   //10 characters plus the terminator
     double lat = 1e-7 * (double)pctx->_pTX->_p_oscillator->_pGPStime->_time_data._i64_lat_100k;  //Roman's original code used 1e-5 instead (bug)
     double lon = 1e-7 * (double)pctx->_pTX->_p_oscillator->_pGPStime->_time_data._i64_lon_100k;  //Roman's original code used 1e-5 instead (bug)
 /*    lon+=(double)0.3 + (0.03*(double)pctx->_txSched.minutes_since_boot);
 	lon+=(double)1.2;
 	lon+=(double)0.01*(double)pctx->_txSched.minutes_since_boot;  //DEBUGGING to simulate motion     */
 
-	snprintf(ten_char_grid,11,get_mh(lat, lon, 10));
+	snprintf(ten_char_grid,sizeof ten_char_grid,"%s",get_mh(lat, lon, 10));
 	grid7=ten_char_grid[6];
 	grid8=ten_char_grid[7];
 	grid9=ten_char_grid[8];

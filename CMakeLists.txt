@@ -32,6 +32,10 @@ target_sources(JAWBONE PUBLIC
                ${CMAKE_CURRENT_LIST_DIR}/WSPRbeacon.c
                ${CMAKE_CURRENT_LIST_DIR}/onewire/onewire_library.c  
                ${CMAKE_CURRENT_LIST_DIR}/main.c 
+               ${CMAKE_CURRENT_LIST_DIR}/nmea.c
+               ${CMAKE_CURRENT_LIST_DIR}/settings_store.c
+               ${CMAKE_CURRENT_LIST_DIR}/geofence/geofence.c
+               ${CMAKE_CURRENT_LIST_DIR}/geofence/geofence_regions.c
 
               )
 ######## #include "defines.h"
@@ -45,6 +49,7 @@ pico_enable_stdio_usb(JAWBONE 1)
 target_include_directories(JAWBONE PRIVATE
                            ${CMAKE_CURRENT_LIST_DIR}
                            ${CMAKE_CURRENT_LIST_DIR}/..
+                           ${CMAKE_CURRENT_LIST_DIR}/geofence
                           )
 
 target_link_libraries(JAWBONE
