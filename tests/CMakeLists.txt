@@ -5,6 +5,10 @@
 #   ctest --test-dir build-tests --output-on-failure
 #
 # Separate from the firmware build: no Pico SDK needed.
+#
+# sim/ runs the real scheduler, GPS, transmit and utility code against simulated time and a
+# simulated GPS: about 2 hours of flight per scenario, 11 scenarios, in under a second.
+# SIM_VERBOSE=1 shows the firmware's own printf output.
 cmake_minimum_required(VERSION 3.13)
 project(jawbone_host_tests C)
 
@@ -41,3 +45,6 @@ add_test(NAME geofence_smoke COMMAND test_geofence_smoke)
 add_executable(test_slot_timing test_slot_timing.c ${ROOT}/slot_timing.c)
 target_include_directories(test_slot_timing PRIVATE ${ROOT} ${CMAKE_CURRENT_SOURCE_DIR})
 add_test(NAME slot_timing COMMAND test_slot_timing)
+
+# Scheduler simulation (real firmware files, simulated clock and GPS).
+add_subdirectory(sim)

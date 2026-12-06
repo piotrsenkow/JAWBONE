@@ -33,7 +33,9 @@
 /* Switch the GPS off between the fix and the slot, and let the RP2040 timer count to the
    slot. The GPS is the largest load while waiting. Set to 0 for the stock behaviour (GPS on
    until the slot starts). Chosen values, not measured: */
+#ifndef GPS_OFF_WHILE_WAITING  /* the host simulation builds both ways */
 #define GPS_OFF_WHILE_WAITING 1
+#endif
 #define GPS_SETTLE_S 15        /* keep the GPS on this long after the first fix, to refine it */
 #define GPS_OFF_MIN_WAIT_S 10  /* not worth switching off for a shorter wait */
 
