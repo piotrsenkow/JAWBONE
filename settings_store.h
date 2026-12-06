@@ -9,7 +9,8 @@
  *
  * Page layout (256 bytes):
  *   0 .. 34     the settings, laid out exactly as stock JAWBONE writes them
- *   35 .. 243   zero
+ *   35 .. 37    data log interval in minutes, ASCII (this fork; stock firmware ignores it)
+ *   38 .. 243   zero
  *   244 .. 247  magic "JBS2"
  *   248 .. 251  sequence number, little endian
  *   252 .. 255  CRC-32 of bytes 0 .. 251, little endian

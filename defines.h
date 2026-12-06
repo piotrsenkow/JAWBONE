@@ -20,7 +20,7 @@
 #define LED_PIN  25 /* 25 for pi pico, 13 for Waveshare rp2040-zero  */
 #define FLASH_TARGET_OFFSET (256 * 1024) //leaves 256k of space for the program
 /* Settings slot B, for crash-safe settings (settings_store.h). Slot A is FLASH_TARGET_OFFSET.
-   Sector 321: after the datalog area, sectors 65 to 320 (datalog_special_functions). */
+   Sector 321: after the data log area, sectors 65 to 320 (main.c, datalog_store.h). */
 #define SETTINGS_SLOT_B_OFFSET (321 * 4096)
 
 /* Hardware watchdog: reboot if the main loop stops for this long. RP2040 maximum is
@@ -37,6 +37,8 @@
 #define GPS_OFF_WHILE_WAITING 1
 #endif
 #define GPS_SETTLE_S 15        /* keep the GPS on this long after the first fix, to refine it */
+#define DATALOG_FIX_WAIT_S 300      /* data log mode: give up on a fix after this long */
+#define DATALOG_DEFAULT_MINUTES 10  /* data log mode: minutes asleep between samples */
 #define GPS_OFF_MIN_WAIT_S 10  /* not worth switching off for a shorter wait */
 
 /* No LED pulses above this GPS altitude: nobody sees them in flight. */
@@ -305,11 +307,9 @@ void show_TELEN_msg(void);
 void process_TELEN_data(void); 
 void onewire_read(void);
 void dallas_setup(void);
-void datalog_special_functions(void);
 void datalog_loop(void);
 void reboot_now(void);
-void go_to_sleep(void);
-void write_to_next_avail_flash(char *text);
+void go_to_sleep(uint32_t minutes);
 void process_chan_num(void);
 
 

@@ -24,6 +24,12 @@
 #include "onewire/ow_rom.h"             // onewire ROM command codes
 #include "onewire/ds18b20.h"            // ds18b20 function codes
 #include "settings_store.h"              // crash-safe settings slots
+#include "boot_cause.h"                  // why the last reset happened
+#include "datalog_store.h"               // GPS data log in flash
+#include "console_key.h"                 // which USB bytes count as a key press
+#include "hardware/structs/vreg_and_chip_reset.h"
+#include "hardware/structs/watchdog.h"
+#include "hardware/sync.h"
 
 
 WSPRbeaconContext *pWSPR;
@@ -40,6 +46,7 @@ char _DEXT_config[5];
 char _battery_mode[2];
 char _Klock_speed[4];         
 char _Datalog_mode[2]; 
+char _Datalog_minutes[4];   //data log: minutes asleep between samples, "1" to "999"
 char _U4B_chan[4];
 char _band_hop[2];
 char _band[2];
@@ -82,9 +89,141 @@ const uint32_t freqs[14] =   							//A:LF,B:MF,C:160,D:80,E:60,F:40,G:30,H:20,I
     {137500,475700,1838100,3570100,5288700,7040100,10140200,14097100,18106100,21096100,24926100,28126100,50294500,144490500}; 
 
 
+static boot_cause last_boot;   //why this boot happened, read once at start-up
+
+/* GPS data log (datalog_store.h) in flash sectors 65 to 320, the area the stock text log used:
+   after settings slot A (sector 64) and before slot B (sector 321). */
+#define DLOG_FIRST_SECTOR 65u
+#define DLOG_SECTOR_COUNT 256u
+_Static_assert(DLOG_FIRST_SECTOR * FLASH_SECTOR_SIZE > FLASH_TARGET_OFFSET, "data log overlaps settings slot A");
+_Static_assert((DLOG_FIRST_SECTOR + DLOG_SECTOR_COUNT) * FLASH_SECTOR_SIZE <= SETTINGS_SLOT_B_OFFSET, "data log overlaps settings slot B");
+
+static void dlog_flash_erase(void *ctx, uint32_t sector)
+{
+	(void)ctx;
+	uint32_t ints = save_and_disable_interrupts();
+	flash_range_erase((DLOG_FIRST_SECTOR + sector) * FLASH_SECTOR_SIZE, FLASH_SECTOR_SIZE);
+	restore_interrupts(ints);
+}
+
+static void dlog_flash_program(void *ctx, uint32_t page, const uint8_t data[DLOG_PAGE_SIZE])
+{
+	(void)ctx;
+	uint32_t ints = save_and_disable_interrupts();
+	flash_range_program(DLOG_FIRST_SECTOR * FLASH_SECTOR_SIZE + page * DLOG_PAGE_SIZE, data, DLOG_PAGE_SIZE);
+	restore_interrupts(ints);
+}
+
+static const dlog_flash dlog_region = {
+	(const uint8_t *)(XIP_BASE + DLOG_FIRST_SECTOR * FLASH_SECTOR_SIZE), DLOG_SECTOR_COUNT,
+	dlog_flash_erase, dlog_flash_program, NULL};
+
+/* The data log, scanned once per boot. A full log is 32,768 records to check, which takes
+   seconds at the 18 MHz system clock (estimate, not measured), so it is not rescanned on
+   every menu redraw. dlog_append and dlog_wipe keep it up to date. */
+static dlog *datalog_get(void)
+{
+	static dlog log;
+	static bool opened;
+	if (!opened)
+	{
+		dlog_open(&log, &dlog_region);
+		opened = true;
+	}
+	return &log;
+}
+
+static uint32_t datalog_minutes(void)
+{
+	int m = atoi(_Datalog_minutes);
+	return (m >= 1 && m <= 999) ? (uint32_t)m : DATALOG_DEFAULT_MINUTES;
+}
+
+static void datalog_dump(void);
+static void datalog_wipe_confirmed(void);
+
+
+/* HardFault: save where it happened in the watchdog scratch registers, which survive the
+   watchdog reset, then reset. The next boot reports it (boot_cause.h). Idea from
+   EngineerGuy314/JAWBONE pull request 17 (The-Bootloader). frame: the registers the core
+   stacked on entry; [5] is lr, [6] is pc. */
+void __attribute__((used)) hardfault_record(uint32_t *frame)
+{
+	boot_cause_mark_crash(watchdog_hw->scratch, frame[6], frame[5]);
+	watchdog_enable(1, false);
+	for (;;) {}
+}
+
+/* Replaces the Pico SDK's default HardFault handler (a breakpoint, then a hang). Finds the
+   stacked registers and calls hardfault_record. ldr and bx rather than a direct branch: a
+   Cortex-M0+ b reaches only 2 KB. */
+void __attribute__((naked)) isr_hardfault(void)
+{
+	__asm volatile(
+		"movs r0, #4                \n"
+		"mov  r1, lr                \n"
+		"tst  r0, r1                \n"
+		"beq  1f                    \n"
+		"mrs  r0, psp               \n"
+		"b    2f                    \n"
+		"1:                         \n"
+		"mrs  r0, msp               \n"
+		"2:                         \n"
+		"ldr  r1, =hardfault_record \n"
+		"bx   r1                    \n"
+		".ltorg                     \n");
+}
+
+/* Reboot on purpose, leaving a mark so the next boot does not report a hang. */
+static void __attribute__((noreturn)) reboot_planned(uint32_t why)
+{
+	boot_cause_mark_planned(watchdog_hw->scratch, why);
+	watchdog_enable(100, 1);
+	for (;;) {}
+}
+
+static void read_boot_cause(void)
+{
+	last_boot = boot_cause_classify(vreg_and_chip_reset_hw->chip_reset, watchdog_hw->reason, watchdog_hw->scratch);
+	boot_cause_clear(watchdog_hw->scratch);
+}
+
+static void print_boot_cause(void)
+{
+	printf("\nLast reset: %s", boot_cause_name(last_boot.kind));
+	if (last_boot.kind == BOOT_CRASH)
+		printf(" at pc 0x%08lx, lr 0x%08lx", (unsigned long)last_boot.pc, (unsigned long)last_boot.lr);
+	printf("\n");
+}
+
+/* A key pressed on the USB serial port (console_key.h): not a terminal's escape sequence. */
+static bool user_pressed_key(void)
+{
+	static console_key parser;
+	uint8_t burst[16];
+	size_t n = 0;
+	int c;
+	while (n < sizeof burst && (c = getchar_timeout_us(0)) >= 0)
+		burst[n++] = (uint8_t)c;
+	if (n == 0)
+	{
+		console_key_idle(&parser);
+		return false;
+	}
+	return console_key_feed(&parser, burst, n);
+}
+
+static void enter_setup_menu(void)
+{
+	if (RfGen._pGPStime)   //NULL until the GPS is set up, which is after the boot countdown
+		RfGen._pGPStime->user_setup_menu_active=1;
+	user_interface();
+}
+
 int main()
 {
    stdio_init_all();
+   read_boot_cause();
 	
 	StampPrintf("\n");DoLogPrint(); srand((unsigned int)time(NULL));// needed asap to wake up the USB stdio port (because StampPrintf includes stdio_init_all();). why though?
 	just_woke_up=1;
@@ -109,8 +248,8 @@ int main()
 	gpio_init(LED_PIN);	gpio_set_dir(LED_PIN, GPIO_OUT); //initialize LED output
 	for (int i=0;i < 40;i++)     //do some blinky on startup, allows time for power supply to stabilize before GPS unit enabled, give user chance to interrupt boot
 		{gpio_put(LED_PIN, 1); printf(" %d",(60-i));		
-		 if (getchar_timeout_us(0)>0)   //looks for input on USB serial port only. Note: getchar_timeout_us(0) returns a -2 (as of sdk 2) if no keypress. Must do this check BEFORE setting Clock Speed in Case you bricked it
-				{RfGen._pGPStime->user_setup_menu_active=1;	user_interface();}		
+		 if (user_pressed_key())   //USB serial port only. Must do this check BEFORE setting Clock Speed in Case you bricked it
+				enter_setup_menu();
 					sleep_ms(100);gpio_put(LED_PIN, 0);sleep_ms(100);}
 
 	read_NVRAM();  //redundant, but doing it here to display nvram on screen 
@@ -125,24 +264,33 @@ int main()
 								 gpio_put(LED_PIN, 1); 
 									else
 								 gpio_put(LED_PIN, 0);	
-							 if (fader>500000) {fader=0;fade_counter+=1;if (fade_counter>15) {watchdog_enable(100, 1);for(;;)	{} }}  //after ~10 secs force a reboot														
+							 if (fader>500000) {fader=0;fade_counter+=1;if (fade_counter>15) reboot_planned(BOOT_WHY_BAD_SETTINGS);}  //after ~10 secs force a reboot														
 						}	
-				RfGen._pGPStime->user_setup_menu_active=1;	//if we get here, they pressed a button (to interrupt the "breathing" that indicates bad nvram)
-				user_interface();  
+				enter_setup_menu();	//if we get here, they pressed a button (to interrupt the "breathing" that indicates bad nvram)
 		}
 	process_chan_num(); //sets minute/lane/id from chan number. usually redundant at this point, but can't hurt
 	
-	if (getchar_timeout_us(0)>0)   //looks for input on USB serial port only. Note: getchar_timeout_us(0) returns a -2 (as of sdk 2) if no keypress. Must do this check BEFORE setting Clock Speed in Case you bricked it
-		{
-		RfGen._pGPStime->user_setup_menu_active=1;	
-		user_interface();   
-		}
+	if (user_pressed_key())   //USB serial port only. Must do this check BEFORE setting Clock Speed in Case you bricked it
+		enter_setup_menu();
 		
 	set_sys_clock_khz( Main_System_Clock_Speed* 1000, true);
 	
 	if (atoi(_Optional_Debug)&(1<<3)) uart_init(uart0, 9600);  //re-ecxecute baud rate setting
 	
 	InitPicoPins();			// Sets GPIO pins roles and directions and also ADC for voltage and temperature measurements (NVRAM must be read BEFORE this, otherwise dont know how to map IO)
+	print_boot_cause();
+
+	if ((_Datalog_mode[0]=='1')||(_Datalog_mode[0]=='2'))   //data log mode: GPS only, nothing is transmitted
+	{
+		gpio_put(VFO_ENABLE_PIN,1);   //clock chip off (inverse logic); it stays off in this mode
+		gpio_put(GPS_ENABLE_PIN,0);   //GPS on
+		RfGen._pGPStime = GPStimeInit(9600);
+		RfGen._pGPStime->Optional_Debug=(uint8_t)atoi(_Optional_Debug);
+		RfGen._pGPStime->verbosity=(uint8_t)_verbosity[0]-'0';
+		RfGen._pGPStime->user_setup_menu_active=0;
+		datalog_loop();   //logs one record, sleeps, reboots
+	}
+
 	night_mode=0;	  //by default
 	if (_battery_mode[0]=='1')
 		{
@@ -209,7 +357,6 @@ int main()
 	RfGen._pGPStime->verbosity=(uint8_t)_verbosity[0]-'0';   
     int tick = 0;int tick2 = 0;int tickd = 0;  //used for timing various messages
 	LED_sequence_start_time = get_absolute_time();
-	if (_Datalog_mode[0]=='1') datalog_loop();
 	
 	if (atoi(_Optional_Debug)&(1<<3))  uart_puts(uart0, "LOOPing...\r\n");  //GPio12 debugging output
 
@@ -240,11 +387,8 @@ int main()
 
 																	}	
 
-		if (getchar_timeout_us(0)>0)   //looks for input on USB serial port only. Note: getchar_timeout_us(0) returns a -2 (as of sdk 2) if no keypress. But if you force it into a Char type, becomes something else
-			{
-			RfGen._pGPStime->user_setup_menu_active=1;	
-			user_interface();   
-			}
+		if (user_pressed_key())   //USB serial port only
+			enter_setup_menu();
 
 		
 		adc_select_input(4);	
@@ -265,7 +409,12 @@ int main()
  		process_TELEN_data();                          //if needed, this puts data into DEXT variables. You can remove this and set the data yourself as shown in the next few lines
 				if(0 == ++tick2 % 10)      //every ~5 sec
 				{
-				if (pWB->_txSched.verbosity>=1) StampPrintf("Temp: %0.1f  Volts: %0.1f  Altitude: %0.0f  Satellite count: %d\n", tempU,volts,RfGen._pGPStime->_altitude ,RfGen._pGPStime->_time_data.sat_count);		
+				if (pWB->_txSched.verbosity>=1)
+				{
+					char status[96];
+					WSPRbeaconGetTxStatus(pWB, status, sizeof status);
+					StampPrintf("Temp: %0.1f  Volts: %0.2f  Alt: %0.0f m  %s\n", tempU, volts, RfGen._pGPStime->_altitude, status);
+				}
 				}
 		
 				handle_LED(pWB->_txSched.led_mode); 
@@ -279,7 +428,7 @@ int main()
 			if (atoi(_Optional_Debug)&(1<<3)) uart_puts(uart0, "gonna sleep\r\n");
 			sleep_ms(100);	
 			gpio_set_dir(GPS_ENABLE_PIN, GPIO_IN);  //let the mosfet drive float
-			go_to_sleep();
+			go_to_sleep(2);
 		}
 }
 }
@@ -586,14 +735,14 @@ show_values();          /* shows current VALUES  AND list of Valid Commands */
     for(;;)
 	{	
 																 printf(UNDERLINE_ON);printf(BRIGHT);
-		printf("\nEnter the command (X,C,S,U,B,V,P,T,A,F,O):");printf(UNDERLINE_OFF);printf(NORMAL);	
+		printf("\nEnter the command (X,C,S,U,B,V,P,T,A,F,O,D):");printf(UNDERLINE_OFF);printf(NORMAL);	
 		c=getchar_timeout_us(60000000);		   //just in case user setup menu was enterred during flight, this will reboot after 60 secs
 		printf("%c\n", c);
-		if (c==PICO_ERROR_TIMEOUT) {printf(CLEAR_SCREEN);printf("\n\n TIMEOUT WAITING FOR INPUT, REBOOTING FOR YOUR OWN GOOD!\n");sleep_ms(100);watchdog_enable(100, 1);for(;;)	{}}
+		if (c==PICO_ERROR_TIMEOUT) {printf(CLEAR_SCREEN);printf("\n\n TIMEOUT WAITING FOR INPUT, REBOOTING FOR YOUR OWN GOOD!\n");sleep_ms(100);reboot_planned(BOOT_WHY_MENU_EXIT);}
 		if (c>90) c-=32; //make it capital either way
 		switch(c)
 		{
-			case 'X':printf(CLEAR_SCREEN);printf("\n\nGOODBYE");watchdog_enable(100, 1);for(;;)	{}
+			case 'X':printf(CLEAR_SCREEN);printf("\n\nGOODBYE");reboot_planned(BOOT_WHY_MENU_EXIT);
 			//case 'R':printf(CLEAR_SCREEN);printf("\n\nCorrupting data..");strncpy(_callsign,"!^&*(",6);write_NVRAM();watchdog_enable(100, 1);for(;;)	{}  //used for testing NVRAM check on boot feature
 			case 'C':get_user_input("Enter callsign: ",_callsign,sizeof(_callsign)); convertToUpperCase(_callsign); write_NVRAM(); break;
 			case 'S':get_user_input("Enter single digit numeric suffix: ", _suffix, sizeof(_suffix)); convertToUpperCase(_suffix); write_NVRAM(); break;
@@ -609,15 +758,22 @@ show_values();          /* shows current VALUES  AND list of Valid Commands */
 			//case 'H':get_user_input("band Hop mode (0,1): ", _band_hop, sizeof(_band_hop)); write_NVRAM(); break;
 			case 'T':show_TELEN_msg();get_user_input("Telemetry (GET) config: ", _DEXT_config, sizeof(_DEXT_config)-1); convertToUpperCase(_DEXT_config); write_NVRAM(); break;
 			case 'A':get_user_input("bAttery mode (0,1): ", _battery_mode, sizeof(_battery_mode)); write_NVRAM(); break;
-			/*case 'D':get_user_input("Data-log mode (0,1,Wipe,Dump): ", _Datalog_mode, sizeof(_Datalog_mode));
-						convertToUpperCase(_Datalog_mode);
-						if ((_Datalog_mode[0]=='D') || (_Datalog_mode[0]=='W') ) 
-								{
-									datalog_special_functions();
-									_Datalog_mode[0]='0';
-								}						 
-							write_NVRAM(); 
-						break;*/
+			case 'D':
+			{
+				char choice[2];
+				get_user_input("Data log (0 off, 1 circular, 2 stop when full, D dump, W wipe): ", choice, sizeof(choice));
+				convertToUpperCase(choice);
+				if (choice[0]=='D') datalog_dump();
+				else if (choice[0]=='W') datalog_wipe_confirmed();
+				else if ((choice[0]>='0')&&(choice[0]<='2'))
+				{
+					_Datalog_mode[0]=choice[0];
+					if (choice[0]!='0')
+						get_user_input("Minutes asleep between samples (1-999): ", _Datalog_minutes, sizeof(_Datalog_minutes));
+					write_NVRAM();
+				}
+				break;
+			}
 
 			//case 'K':get_user_input("Klock speed: ", _Klock_speed, sizeof(_Klock_speed)); write_NVRAM(); break;
 			
@@ -708,6 +864,7 @@ strncpy(_Optional_Debug, flash_target_contents+28, 3);
 //strncpy( xmit_ends, flash_target_contents+33, 2);
 memcpy(&xmit_starts, flash_target_contents + 31, 2);
 memcpy(&xmit_ends, flash_target_contents + 33, 2);
+strncpy(_Datalog_minutes, flash_target_contents+35, 3); _Datalog_minutes[3]=0;   //this fork: data log interval
 
 
 
@@ -744,6 +901,7 @@ void write_NVRAM(void)
 	//strncpy(data_chunk+33,xmit_ends, 2);
 	memcpy(data_chunk + 31, &xmit_starts, 2);
 	memcpy(data_chunk + 33, &xmit_ends, 2);
+	strncpy(data_chunk+35,_Datalog_minutes, 3);   //this fork: data log interval
 
 
 	//seal with a sequence number and CRC, and write to the slot that does NOT hold the newest good copy,
@@ -780,14 +938,14 @@ void check_data_validity_and_set_defaults(void)
 	if ( (_battery_mode[0]<'0') || (_battery_mode[0]>'1')) {_battery_mode[0]='0'; write_NVRAM();} //
 	if ( (atoi(_Klock_speed)<5) || (atoi(_Klock_speed)>300)) {strcpy(_Klock_speed,"18"); write_NVRAM();} 
 	if ( (atoi(_U4B_chan)<0) || (atoi(_U4B_chan)>599)) {strcpy(_U4B_chan,"599"); write_NVRAM();} 
-	if ( (_Datalog_mode[0]!='0') && (_Datalog_mode[0]!='1') && (_Datalog_mode[0]!='D') && (_Datalog_mode[0]!='W')) {_Datalog_mode[0]='0'; write_NVRAM();}
+	if ( (_Datalog_mode[0]!='0') && (_Datalog_mode[0]!='1') && (_Datalog_mode[0]!='2')) {_Datalog_mode[0]='0'; write_NVRAM();}
+	if ( (atoi(_Datalog_minutes)<1) || (atoi(_Datalog_minutes)>999)) {snprintf(_Datalog_minutes, sizeof _Datalog_minutes, "%d", DATALOG_DEFAULT_MINUTES); write_NVRAM();}
 	if ( (_band_hop[0]<'0') || (_band_hop[0]>'1')) {_band_hop[0]='0'; write_NVRAM();} //
 	if ( (_band[0]<'F') || (_band[0]>'M')) {_band[0]='H'; write_NVRAM();} //
 
 //certain modes have been hidden. following lines make sure they are not accidentally enabled from data corruption
 strcpy(_Klock_speed,"18");
 //_battery_mode[0]='0';
-_Datalog_mode[0]='0';
 _band_hop[0]='0'; 
 _suffix[0]='-';  //removed type-3 (zachtek mode) Dec 202
 }
@@ -812,7 +970,8 @@ int result=1;
 	if ( ((_DEXT_config[0]<'0') || (_DEXT_config[0]>'F'))&& (_DEXT_config[0]!='-')) {result=-1;}
 	if ( (_battery_mode[0]<'0') || (_battery_mode[0]>'1')) {result=-1;} 	
 	if ( (atoi(_Klock_speed)<5) || (atoi(_Klock_speed)>300)) {result=-1;} 	
-	if ( (_Datalog_mode[0]!='0') && (_Datalog_mode[0]!='1')) {result=-1;}
+	if ( (_Datalog_mode[0]!='0') && (_Datalog_mode[0]!='1') && (_Datalog_mode[0]!='2')) {result=-1;}
+	//_Datalog_minutes is not checked here: a bad value only falls back to the default (datalog_minutes())
 	if ( (atoi(_U4B_chan)<0) || (atoi(_U4B_chan)>599)) {result=-1;} 
 	if ( (_band_hop[0]<'0') || (_band_hop[0]>'1')) {result=-1;} 
 	if ( (_band[0]<'F') || (_band[0]>'M')) {result=-1;} 
@@ -847,8 +1006,11 @@ printf("Optional debug:%s\n\t",_Optional_Debug);
 //printf("custom Pcb IO mappings:%s\n\t",_custom_PCB);
 printf("Telemetry config:%s   (please set to '---' if unused)\n\t",_DEXT_config);
 //printf("Klock speed (temp) :%sMhz  \n",_Klock_speed);
-//printf("Datalog mode:%s\n\t",_Datalog_mode);
 printf("bAttery (low power) mode:%s\n\t",_battery_mode);
+printf("Data log mode:%s (0 off, 1 circular, 2 stop when full; 1 and 2 never transmit)  every %lu min  %lu records stored\n\t",
+       _Datalog_mode, (unsigned long)datalog_minutes(), (unsigned long)datalog_get()->count);
+printf("Last reset: %s\n\t", boot_cause_name(last_boot.kind));
+if (last_boot.kind == BOOT_CRASH) printf("  crash at pc 0x%08lx, lr 0x%08lx\n\t", (unsigned long)last_boot.pc, (unsigned long)last_boot.lr);
 /*printf("secret band Hopping mode:%s\n\n",_band_hop);*/
 
 							printf(UNDERLINE_ON);printf(BRIGHT);
@@ -865,7 +1027,7 @@ printf("O: Optional debug functions (bitmapped 0 - 255) \n\t");
 //printf("P: custom Pcb mode IO mappings (0,1)\n\t");
 printf("T: generic extended Telemetry config\n\t");
 //printf("K: Klock speed  \n\t");
-//printf("D: Datalog mode (0,1,(W)ipe memory, (D)ump memory) see wiki\n\t");
+printf("D: Data log: mode, interval, (D)ump as CSV, (W)ipe\n\t");
 printf("A: bAttery (low power) mode \n\t");
 printf("F: Frequency output (antenna tuning mode)\n\t");
 //printf("H: secret band Hopping mode \n\n");
@@ -1067,191 +1229,130 @@ void dallas_setup() {
      }
 }
 /////////////////////////////////////////////////////////////////////////////////////////////////
-void datalog_special_functions()   //this called only from user-setup menu
+static void dlog_print_record(void *ctx, const dlog_record *r)
 {
-/*		FLASH_TARGET_OFFSET(0x4 0000): a pointer to a safe place after the program memory  (
-		xip_base offset (0x1000 0000) only needed when READING, not writing)
-	    FLASH_TARGET_OFFSET = 040000x
-		FLASH_SECTOR_SIZE,   4096
-		FLASH_PAGE_SIZE       256 */		
-
-uint8_t *pointer_to_byte;
-char c;
-uint32_t byte_counter;
-uint32_t sector_count; //65- 321  //add xip_base offset ONLY when reading, each sector is 4096 bytes. this is 1MB of data in a safe place (could go close to 2MB theoreticallY). sector 64 is where NBRAM (user settings) are
-	
-if (_Datalog_mode[0]=='D') //Dumps memory to usb serial port
-{
-			printf("About to dump...\n");
-
-			for (sector_count=65;sector_count<(321-1);sector_count+=1)   //sector 64 is  where user settings are, so start at 65			
-			{
-				for (byte_counter=0;byte_counter<(FLASH_SECTOR_SIZE-1);byte_counter+=1)   
-				{
-					pointer_to_byte=(char *)(XIP_BASE+byte_counter+(sector_count*FLASH_SECTOR_SIZE));
-					c = *pointer_to_byte;
-					if (c==255) break;    //255 is uninitialized or blank					
-					printf("%c",c);
-				//sleep_ms(5);                     //may or may not be needed for very large transfers?
-				}  
-				if (c==255) break;
-			}
-			printf("\nDone dumping memory, zero reached at %d bytes in sector %d\n",byte_counter,sector_count);
+	(void)ctx;
+	char utc[12] = "";
+	char ttff[8] = "";
+	if (r->utc_s != DLOG_NO_TIME)
+		snprintf(utc, sizeof utc, "%02lu:%02lu:%02lu", (unsigned long)(r->utc_s / 3600), (unsigned long)(r->utc_s / 60 % 60), (unsigned long)(r->utc_s % 60));
+	if (r->ttff_s != DLOG_NO_FIX)
+		snprintf(ttff, sizeof ttff, "%u", (unsigned)r->ttff_s);
+	char where[48] = ",,";   //lat,lon,alt_m: empty without a fix
+	if (r->flags & DLOG_FLAG_FIX)
+		snprintf(where, sizeof where, "%.7f,%.7f,%d", 1e-7 * r->lat_1e7, 1e-7 * r->lon_1e7, (int)r->alt_m);
+	printf("%lu,%lu,%s,%d,%s,%u,%s,%.3f,%d,%s,%u\n",
+	       (unsigned long)r->seq, (unsigned long)r->uptime_s, utc, (r->flags & DLOG_FLAG_FIX) ? 1 : 0,
+	       where, (unsigned)r->sats, ttff, r->supply_mv / 1000.0, (int)r->temp_c,
+	       boot_cause_name((boot_cause_kind)r->boot_cause), (unsigned)r->uart_errors);
 }
 
-if(_Datalog_mode[0]=='W')   
+static void datalog_dump(void)   //menu: D, then D
 {
-	printf("WIPING EVERYTHING in 5 seconds! press a key to abort....\n");
-	int cc=getchar_timeout_us(6000000);		
-
-  if (cc==PICO_ERROR_TIMEOUT)
-  {
-	printf("wiping in process, please wait...\n");
-	uint32_t ints = save_and_disable_interrupts();	
-	flash_range_erase(FLASH_SECTOR_SIZE*65L,FLASH_SECTOR_SIZE*256L );  
-	restore_interrupts (ints);
-	printf("* * * Done Wiping! * * * \n");
-  }
-  else	printf("Wipe aborted. Phew!\n");  
+	dlog *log = datalog_get();
+	printf("\n%lu records, %lu damaged slots skipped. CSV:\n", (unsigned long)log->count, (unsigned long)log->damaged);
+	printf("seq,awake_s,utc,fix,lat,lon,alt_m,sats,ttff_s,supply_v,temp_c,last_reset,gps_char_errors\n");
+	dlog_each(log, dlog_print_record, NULL);
+	printf("end of log\n");
 }
 
-}
-///////////////////////////////////////////////////////////////////////////////////////////////////////////////////////////////////////
-void write_to_next_avail_flash(char *text)   //text can be a literal, a pointer to char arracy, or a char array
+static void datalog_wipe_confirmed(void)   //menu: D, then W
 {
-uint32_t byte_counter;
-uint32_t sector_count;	
-uint32_t found_byte_location;
-uint32_t found_sector;	
-uint8_t current_sector_data[4096];		
-uint8_t next_sector_data[4096];		
-uint8_t *pointer_to_byte;
-char c;
-size_t length_of_input = strlen(text);
-
-		for (sector_count=65;sector_count<(321-1);sector_count+=1)     //find next open spot	
-			{
-				for (byte_counter=0;byte_counter<(FLASH_SECTOR_SIZE-1);byte_counter+=1)   
-				{
-					pointer_to_byte=(char *)(XIP_BASE+byte_counter+(sector_count*FLASH_SECTOR_SIZE));
-					c = *pointer_to_byte;
-					if (c==255) break;    //255 is uninitialized or blank					
-				}  
-				if (c==255) break;
-			}
-	printf("found opening at byte # %d bytes in sector # 	%d\n",byte_counter,sector_count);
-	found_sector=sector_count;
-	found_byte_location=byte_counter;
-
-//read the whole sector
-	for (byte_counter=0;byte_counter<(FLASH_SECTOR_SIZE-1);byte_counter+=1)   
-				{
-					pointer_to_byte=(char *)(XIP_BASE+byte_counter+(found_sector*FLASH_SECTOR_SIZE));
-					c = *pointer_to_byte;
-					current_sector_data[byte_counter]=c;					
-				}  
-
-//read the entire NEXT sector (just in case wrapping is needed)
-	for (byte_counter=0;byte_counter<(FLASH_SECTOR_SIZE-1);byte_counter+=1)   
-				{
-					pointer_to_byte=(char *)(XIP_BASE+byte_counter+((found_sector+1)*FLASH_SECTOR_SIZE));
-					c = *pointer_to_byte;
-					next_sector_data[byte_counter]=c;					
-				}  
-	
-if ( (length_of_input + found_byte_location)>FLASH_SECTOR_SIZE)  //then need to wrap
-				//need to span 2 sectors
-			{
-				for (byte_counter=found_byte_location;byte_counter<FLASH_SECTOR_SIZE;byte_counter+=1)   //first part
-				{
-					current_sector_data[byte_counter]= *((char *)(text+byte_counter-found_byte_location));					
-				}  
-				for (byte_counter=0;byte_counter<(length_of_input-(FLASH_SECTOR_SIZE-found_byte_location));byte_counter+=1)   //2nd part part
-				{
-					next_sector_data[byte_counter]= *((char *)(text+byte_counter + (FLASH_SECTOR_SIZE-found_byte_location)      ));					
-				}
-				
-			}
-			else
-				//can fit new data in current sector
-			{
-				for (byte_counter=found_byte_location;byte_counter<(found_byte_location+length_of_input);byte_counter+=1)   
-				{
-					current_sector_data[byte_counter]= *((char *)(text+byte_counter-found_byte_location));					
-				}
-			}
-	
-	uint32_t ints = save_and_disable_interrupts();	
-	flash_range_erase(FLASH_SECTOR_SIZE*found_sector,FLASH_SECTOR_SIZE);  	
-	flash_range_program(FLASH_SECTOR_SIZE*found_sector, current_sector_data, FLASH_SECTOR_SIZE);  
-	flash_range_erase(FLASH_SECTOR_SIZE*(1+found_sector),FLASH_SECTOR_SIZE);  
-	flash_range_program(FLASH_SECTOR_SIZE*(1+found_sector), next_sector_data, FLASH_SECTOR_SIZE); 
-	restore_interrupts (ints);
-	
-	printf("size of input string %s is: %d wrote it to byte %d in sector %d\n",text,length_of_input,found_byte_location,found_sector);
-
+	printf("\nErasing the whole data log in 5 seconds. Press a key to cancel...\n");
+	if (getchar_timeout_us(5000000) != PICO_ERROR_TIMEOUT)
+	{
+		printf("Cancelled.\n");
+		return;
+	}
+	printf("Erasing %u sectors, this can take a minute...\n", DLOG_SECTOR_COUNT);
+	dlog_wipe(datalog_get());
+	printf("Data log erased.\n");
 }
-//////////////////////////
-void datalog_loop()          //datalogging is very out of date
+
+/* Data log mode, once per boot: wait for a GPS fix (or give up), let it settle, write one
+   record, switch the GPS off, sleep, reboot. The clock chip is never switched on, so nothing
+   is transmitted: usable for bench, freezer and sunlight tests without a licence. */
+void datalog_loop(void)
 {
-	char string_to_log[400];
-	absolute_time_t GPS_wait_start_time;
-	uint64_t t;
-	int elapsed_seconds;
+	const float conversionFactor = 3.3f / (1 << 12);
+	dlog_mode mode = (_Datalog_mode[0]=='2') ? DLOG_STOP_WHEN_FULL : DLOG_CIRCULAR;
+	GPStimeData *t = &RfGen._pGPStime->_time_data;
 
-				printf("Enterring DATA LOG LOOP. waiting for sat lock or 65 sec max\n");
-				const float conversionFactor = 3.3f / (1 << 12);          //read temperature
-				adc_select_input(4);	
-				float adc = (float)adc_read() * conversionFactor;
-				float tempf =32+(( 27.0f - (adc - 0.706f) / 0.001721f)*(9.0f/5.0f));						
-				adc_select_input(3);  //if setup correctly, ADC3 reads Vsys   // read voltage
-				volts = 3*(float)adc_read() * conversionFactor;  
+	watchdog_enable(WATCHDOG_TIMEOUT_MS, true);
+	printf("\nDATA LOG mode %c: nothing is transmitted. Waiting up to %d s for a GPS fix.\n",
+	       _Datalog_mode[0], DATALOG_FIX_WAIT_S);
 
-				GPS_wait_start_time = get_absolute_time();
-	 
-				do
-					{
-						GPStimeProcess();
-						t = absolute_time_diff_us(GPS_wait_start_time, get_absolute_time());	
-										if (getchar_timeout_us(0)>0)   //looks for input on USB serial port only. Note: getchar_timeout_us(0) returns a -2 (as of sdk 2) if no keypress. But if you force it into a Char type, becomes something else
-										{
-											RfGen._pGPStime->user_setup_menu_active=1;	
-											user_interface();   
-										}
-					} 
-				while (( t<450000000ULL )&&(RfGen._pGPStime->_time_data.sat_count<4));               //wait for RfGen._pGPStime->_time_data.sat_coun>4 with 65 second maximum time
-					//set to 450 seconds !!!!!
-				elapsed_seconds= t  / 1000000ULL;
+	absolute_time_t gps_on = get_absolute_time();   //the GPS was switched on just before this call
+	absolute_time_t fix_at = gps_on;
+	bool had_fix = false;
+	uint16_t ttff_s = DLOG_NO_FIX;
+	for (;;)
+	{
+		watchdog_update();
+		GPStimeProcess();
+		if (user_pressed_key())
+			enter_setup_menu();
+		absolute_time_t now = get_absolute_time();
+		if (!had_fix && t->_u8_is_solution_active)
+		{
+			had_fix = true;
+			fix_at = now;
+			ttff_s = (uint16_t)(absolute_time_diff_us(gps_on, now) / 1000000);
+			printf("GPS fix after %u s, %d sats; waiting %d s for it to settle\n", (unsigned)ttff_s, t->sat_count, GPS_SETTLE_S);
+		}
+		if (had_fix && absolute_time_diff_us(fix_at, now) >= (int64_t)GPS_SETTLE_S * 1000000)
+			break;
+		if (!had_fix && absolute_time_diff_us(gps_on, now) >= (int64_t)DATALOG_FIX_WAIT_S * 1000000)
+			break;
+		sleep_ms(50);
+	}
 
-				if (RfGen._pGPStime->_time_data.sat_count>=4)
-				{
-				for (int i = 0; i < 300; i++) { sleep_ms(10); GPStimeProcess(); } //even though sat count seen, wait a bit longer (3 s), still reading GPS
-				snprintf(string_to_log,sizeof string_to_log,"latitutde:,%lli,longitude:,%lli,altitude:,%f,sat count:,%d,time:,%s,temp:,%f,bat voltage:,%f,seconds to aquisition:,%d\n",RfGen._pGPStime->_time_data._i64_lat_100k,RfGen._pGPStime->_time_data._i64_lon_100k,RfGen._pGPStime->_altitude,RfGen._pGPStime->_time_data.sat_count,RfGen._pGPStime->_time_data._full_time_string,tempf,volts,elapsed_seconds);
-				write_to_next_avail_flash(string_to_log);
-				printf("GPS data has been logged.\n");
-				}
-					else
-				{
-				snprintf(string_to_log,sizeof string_to_log,"no reading, time might be:,%s,temp:,%f,bat voltage:,%f\n",RfGen._pGPStime->_time_data._full_time_string,tempf,volts);
-				write_to_next_avail_flash(string_to_log);
-				printf("NO GPS seen :-(\n");
-				}
+	dlog_record rec;
+	memset(&rec, 0, sizeof rec);
+	rec.uptime_s = to_ms_since_boot(get_absolute_time()) / 1000;   //seconds awake this boot (each sample is a new boot)
+	rec.sats = (uint8_t)t->sat_count;
+	if (t->_u8_is_solution_active)
+	{
+		float alt = RfGen._pGPStime->_altitude;
+		rec.flags = DLOG_FLAG_FIX;
+		rec.lat_1e7 = (int32_t)t->_i64_lat_100k;   //units of 1e-7 degree, despite the name
+		rec.lon_1e7 = (int32_t)t->_i64_lon_100k;
+		rec.alt_m = (int16_t)(alt < -32768.0f ? -32768 : alt > 32767.0f ? 32767 : alt);
+	}
+	rec.utc_s = to_us_since_boot(GPStimeLastTimeStamp()) != 0 ? (uint32_t)(t->hour * 3600 + t->minute * 60 + t->_seconds) : DLOG_NO_TIME;
+	rec.ttff_s = ttff_s;
+	adc_select_input(3);   //supply, as the firmware's volts reading: ADC3 x 3
+	rec.supply_mv = (uint16_t)(3000.0f * (float)adc_read() * conversionFactor);
+	adc_select_input(4);   //RP2040 temperature sensor
+	float temp_c = 27.0f - ((float)adc_read() * conversionFactor - 0.706f) / 0.001721f;
+	rec.temp_c = (int8_t)(temp_c < -128.0f ? -128 : temp_c > 127.0f ? 127 : temp_c);
+	rec.boot_cause = (uint8_t)last_boot.kind;
+	uint32_t line_errors = 0, dropped = 0;
+	GPStimeUartErrors(&line_errors, &dropped);
+	rec.uart_errors = (uint8_t)(line_errors + dropped > 255 ? 255 : line_errors + dropped);
 
-				printf("About to sleep!\n");
-				gpio_set_dir(GPS_ENABLE_PIN, GPIO_IN);  //let the mosfet drive float
+	gpio_put(GPS_ENABLE_PIN,1);   //GPS off (inverse logic) before the log scan, the flash write and the sleep
+	dlog *log = datalog_get();
+	if (dlog_append(log, &rec, mode) == DLOG_OK)
+		printf("Logged record %lu (%s). %lu records stored.\n", (unsigned long)rec.seq, had_fix ? "fix" : "no fix", (unsigned long)log->count);
+	else
+		printf("Data log full (mode 2, stop when full): record not stored.\n");
 
-
-				go_to_sleep();
-
+	uint32_t minutes = datalog_minutes();
+	printf("Sleeping %lu min.\n", (unsigned long)minutes);
+	gpio_set_dir(GPS_ENABLE_PIN, GPIO_IN);  //let the mosfet drive float
+	go_to_sleep(minutes);
 }
 //////////////////////////////////////////////////////////////////////////////////////////////////////////////////////////////////
 void reboot_now()
 {
-printf("\n\nrebooting...");watchdog_enable(100, 1);for(;;)	{}
+printf("\n\nrebooting...");reboot_planned(BOOT_WHY_REQUESTED);
 }
 //////////////////////////////////////////////////////////////////////////////////////////////////////////////////////////////////
-void go_to_sleep(void)
+void go_to_sleep(uint32_t minutes)   //sleep on the RTC (ring oscillator clock: approximate), then reboot
 {
+    if (minutes < 1) minutes = 1;
+    if (minutes > 999) minutes = 999;
     struct tm current_time = {
         .tm_year = 120,   // 2020 (years since 1900)
         .tm_mon  = 0,     // January (0-11)
@@ -1270,8 +1371,10 @@ void go_to_sleep(void)
 
 
 
-    // One minute until wakeup
-    alarm_time.tm_min += 2;
+    // Wake up `minutes` after 01:01:00. Hour and minute set directly: the RTC alarm does not
+    // carry an overflowing minute into the hour, so 01:61 would never match.
+    alarm_time.tm_hour = (int)((61u + minutes) / 60u);
+    alarm_time.tm_min = (int)((61u + minutes) % 60u);
 
     // Initialize AON timer / RP2040 RTC
     if (!aon_timer_start_calendar(&current_time))
@@ -1307,11 +1410,7 @@ void go_to_sleep(void)
     __wfi();
 
     // Woke up. Force watchdog reset.
-    watchdog_enable(100, 1);
-
-    for (;;)
-    {
-    }
+    reboot_planned(BOOT_WHY_SLEEP_WAKE);
 }
 ////////////////////////////////////
 void process_chan_num()   
