@@ -27,6 +27,12 @@ static volatile uint16_t s_rx_head; /* written only by the interrupt */
 static volatile uint16_t s_rx_tail; /* written only by GPStimeProcess */
 static volatile uint32_t s_rx_overruns;
 static nmea_line s_line;
+static absolute_time_t s_time_stamp;  /* when the last sentence carrying the time was parsed */
+
+absolute_time_t GPStimeLastTimeStamp(void)
+{
+    return s_time_stamp;
+}
 
 GPStimeContext *GPStimeInit(int uart_baud)
 {
@@ -121,6 +127,7 @@ int parse_GPS_data(GPStimeContext *pg)
 
     if (g.has_time)
     {
+        s_time_stamp = get_absolute_time();
         pg->_time_data._u8_last_digit_minutes = g.hhmmss[3];
         pg->_time_data._seconds = g.second;
         pg->_time_data._u8_last_digit_hour = g.hhmmss[1];

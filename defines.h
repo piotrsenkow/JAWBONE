@@ -29,6 +29,16 @@
 
 /* Power-cycle the GPS if it has had no fix for this long since it was switched on. */
 #define GPS_NO_FIX_RESTART_MINUTES 20
+
+/* Switch the GPS off between the fix and the slot, and let the RP2040 timer count to the
+   slot. The GPS is the largest load while waiting. Set to 0 for the stock behaviour (GPS on
+   until the slot starts). Chosen values, not measured: */
+#define GPS_OFF_WHILE_WAITING 1
+#define GPS_SETTLE_S 15        /* keep the GPS on this long after the first fix, to refine it */
+#define GPS_OFF_MIN_WAIT_S 10  /* not worth switching off for a shorter wait */
+
+/* No LED pulses above this GPS altitude: nobody sees them in flight. */
+#define LED_DARK_ABOVE_M 3000
 #define CONFIG_LOCATOR4 "AA22AB"       	       //gets overwritten by gps data anyway       
 
 #define LOW_CUTOFF_TEMP_FOR_SLEEP 666
@@ -382,6 +392,7 @@ int parse_GPS_data(GPStimeContext *pg);
 void RAM (GPStimeUartRxIsr)();
 void GPStimeDump(const GPStimeData *pd);
 void GPStimeProcess(void);   /* call from the main loop: parses queued GPS characters */
+absolute_time_t GPStimeLastTimeStamp(void);   /* when the last sentence carrying the time was parsed */
 inline uint64_t GetUptime64(void)
 {
     const uint32_t lo = timer_hw->timelr;

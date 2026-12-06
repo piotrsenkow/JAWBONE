@@ -34,6 +34,7 @@ target_sources(JAWBONE PUBLIC
                ${CMAKE_CURRENT_LIST_DIR}/main.c 
                ${CMAKE_CURRENT_LIST_DIR}/nmea.c
                ${CMAKE_CURRENT_LIST_DIR}/settings_store.c
+               ${CMAKE_CURRENT_LIST_DIR}/slot_timing.c
                ${CMAKE_CURRENT_LIST_DIR}/geofence/geofence.c
                ${CMAKE_CURRENT_LIST_DIR}/geofence/geofence_regions.c
 

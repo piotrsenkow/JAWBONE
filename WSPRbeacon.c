@@ -12,6 +12,7 @@
 #include "hardware/watchdog.h"
 #include "pico/multicore.h"
 #include "geofence.h"
+#include "slot_timing.h"
 
 
 
@@ -69,6 +70,38 @@ extern float deg_f;
 static uint32_t geofence_skips;  //windows skipped because the position was in a no-transmit region
 static uint32_t gps_restarts;    //times the GPS was power-cycled after going too long without a fix
 static absolute_time_t last_fix_seen;  //last time the scheduler saw a valid fix
+static absolute_time_t first_fix_this_cycle;  //first fix since the GPS was last switched on
+static bool have_fix_this_cycle;
+static absolute_time_t slot_due;       //SEQ 55: when the slot starts, by the RP2040 timer
+static int slot_minute;                //SEQ 55: last digit of the slot's minute
+static uint32_t gps_early_offs;        //windows where the GPS was switched off before the slot
+
+/// Locked and waiting for the slot. Returns the next SEQ: 60 if the slot starts now; 55 with the
+/// GPS switched off if the fix has settled and the slot is far enough away (the RP2040 timer then
+/// counts to the slot, as it already does for the second and later packets of a window); or
+/// stay_seq to keep watching the GPS, as the stock firmware does.
+static int wait_for_slot(WSPRbeaconContext *pctx, int stay_seq)
+{
+	GPStimeData *t = &pctx->_pTX->_p_oscillator->_pGPStime->_time_data;
+	int digit = -1;
+	int wait_s = slot_seconds_until(schedule, t->_u8_last_digit_minutes - '0', t->_seconds, &digit);
+	if (wait_s == 0)
+		return 60;
+#if GPS_OFF_WHILE_WAITING
+	if (wait_s >= GPS_OFF_MIN_WAIT_S && have_fix_this_cycle &&
+		absolute_time_diff_us(first_fix_this_cycle, get_absolute_time()) >= (int64_t)GPS_SETTLE_S * 1000000)
+	{
+		//time the slot from the moment the sentence carrying this second was parsed
+		slot_due = delayed_by_us(GPStimeLastTimeStamp(), (uint64_t)wait_s * 1000000u);
+		slot_minute = digit;
+		gpio_put(GPS_ENABLE_PIN,1);   //GPS off (inverse logic). Position and altitude keep their last values
+		gps_early_offs++;
+																		if (pctx->_pTX->_p_oscillator->_pGPStime->Optional_Debug&(1<<2)) printf("GPS off until the slot, %d s away (early off #%lu)\n", wait_s, (unsigned long)gps_early_offs);
+		return 55;
+	}
+#endif
+	return stay_seq;
+}
 
 /// If the GPS has had no fix for GPS_NO_FIX_RESTART_MINUTES, counted from when it was switched
 /// on or from its last fix, whichever is later, switch it off for a second and start the search
@@ -215,7 +248,15 @@ int WSPRbeaconTxScheduler(WSPRbeaconContext *pctx, int verbose)   // called ever
 {
               	
     const uint32_t is_GPS_active = pctx->_pTX->_p_oscillator->_pGPStime->_time_data._u8_is_solution_active;  //on if valid 3d fix
-	if (is_GPS_active==1) last_fix_seen = get_absolute_time();
+	if ((is_GPS_active==1) && (SEQ>=30) && (SEQ<=50))   //GPS on and talking: not a value left over from before it was switched off
+	{
+		last_fix_seen = get_absolute_time();
+		if (!have_fix_this_cycle)
+		{
+			first_fix_this_cycle = last_fix_seen;
+			have_fix_this_cycle = true;
+		}
+	}
 	pctx->_txSched.minutes_since_boot=floor((to_ms_since_boot(get_absolute_time()) / (uint32_t)60000) );     //used for DEXT
 	
 	if (SEQ==10)
@@ -223,6 +264,7 @@ int WSPRbeaconTxScheduler(WSPRbeaconContext *pctx, int verbose)   // called ever
 		gpio_put(VFO_ENABLE_PIN,1);sleep_ms(2);gpio_put(GPS_ENABLE_PIN,0); //VFO off, GPS ON										
 		pctx->_pTX->_p_oscillator->_pGPStime->message_count=0;
 		start_time_of_GPS_search=get_absolute_time();		
+		have_fix_this_cycle = false;
 		SEQ=20;
 																		if (pctx->_pTX->_p_oscillator->_pGPStime->Optional_Debug&(1<<2))	printf("enabling GPS\n");
 	}
@@ -270,14 +312,15 @@ int WSPRbeaconTxScheduler(WSPRbeaconContext *pctx, int verbose)   // called ever
 		current_minute = pctx->_pTX->_p_oscillator->_pGPStime->_time_data._u8_last_digit_minutes - '0';  //convert from char to int
 		current_second = pctx->_pTX->_p_oscillator->_pGPStime->_time_data._seconds;
 
-		if((schedule[current_minute]==1)&&(current_second==0))
+		int next = wait_for_slot(pctx, 30);   //60: slot now (stock test: schedule[minute]==1 and second 0)
+		if (next==60)
 			{
 				pctx->_txSched.led_mode = 3;
 				first_broadcast_of_the_day=0;
 				altitude_snapshot=pctx->_pTX->_p_oscillator->_pGPStime->_altitude;     //save the value for later when used in 2nd packet
 				SEQ=60;
 			}
-			else SEQ=30;
+			else SEQ=next;  //30: keep watching the GPS; 55: GPS off, timer counts to the slot
 	}
 
 
@@ -309,11 +352,21 @@ int WSPRbeaconTxScheduler(WSPRbeaconContext *pctx, int verbose)   // called ever
 		current_minute = pctx->_pTX->_p_oscillator->_pGPStime->_time_data._u8_last_digit_minutes - '0';  //convert from char to int
 		current_second = pctx->_pTX->_p_oscillator->_pGPStime->_time_data._seconds;
 		//if((schedule[current_minute]>0)&&(current_second==0))
-		  if((schedule[current_minute]==1)&&(current_second==0)) //changed so won't start xmitting until the beginning of slot 1 (in case it took more than 120 secs for lock)
+		  //only at the beginning of slot 1 (in case it took more than 120 secs for lock); 40 jumps back to check if GPS got lost; 55: GPS off, timer counts to the slot
+		SEQ = wait_for_slot(pctx, 40);
+	}
+
+	if (SEQ==55)  //GPS off, fix and time saved: wait for the slot on the RP2040 timer
+	{
+		pctx->_txSched.led_mode = 2;
+		if (absolute_time_diff_us(get_absolute_time(), slot_due) <= 0)
 		{
+			current_minute = slot_minute;   //SEQ 70 picks the packet type from schedule[current_minute]
+			first_broadcast_of_the_day=0;
+			altitude_snapshot=pctx->_pTX->_p_oscillator->_pGPStime->_altitude;
+			pctx->_txSched.led_mode = 3;
 			SEQ=60;
 		}
-		else SEQ=40;  //jump back to check if GPS got lost			
 	}
 
 	if (SEQ==60) //GPS Off, VFO ON. also convert last known good positions to characters

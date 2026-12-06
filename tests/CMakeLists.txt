@@ -37,3 +37,7 @@ add_executable(test_geofence_smoke test_geofence_smoke.c ${ROOT}/geofence/geofen
                                    ${ROOT}/geofence/geofence_regions.c)
 target_include_directories(test_geofence_smoke PRIVATE ${ROOT}/geofence ${CMAKE_CURRENT_SOURCE_DIR})
 add_test(NAME geofence_smoke COMMAND test_geofence_smoke)
+
+add_executable(test_slot_timing test_slot_timing.c ${ROOT}/slot_timing.c)
+target_include_directories(test_slot_timing PRIVATE ${ROOT} ${CMAKE_CURRENT_SOURCE_DIR})
+add_test(NAME slot_timing COMMAND test_slot_timing)

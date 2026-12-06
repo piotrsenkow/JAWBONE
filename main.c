@@ -463,6 +463,7 @@ void handle_LED(int led_state)
 
 {
  static int tik;
+ if (RfGen._pGPStime->_altitude > LED_DARK_ABOVE_M) { gpio_put(LED_PIN, 0); return; }  //in flight: save the LED current
  uint64_t t = absolute_time_diff_us(LED_sequence_start_time, get_absolute_time());
  int i = t / 400000ULL;     //400mS total period of a LED flash
 
