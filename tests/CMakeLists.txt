@@ -50,5 +50,9 @@ add_executable(test_boot_cause test_boot_cause.c ${ROOT}/boot_cause.c)
 target_include_directories(test_boot_cause PRIVATE ${ROOT} ${CMAKE_CURRENT_SOURCE_DIR})
 add_test(NAME boot_cause COMMAND test_boot_cause)
 
+add_executable(test_datalog_store test_datalog_store.c ${ROOT}/datalog_store.c)
+target_include_directories(test_datalog_store PRIVATE ${ROOT} ${CMAKE_CURRENT_SOURCE_DIR})
+add_test(NAME datalog_store COMMAND test_datalog_store)
+
 # Scheduler simulation (real firmware files, simulated clock and GPS).
 add_subdirectory(sim)
